@@ -167,12 +167,17 @@ export function resolveInferencePolicy(input: {
   modelMaxOutputTokens?: number;
   modelContextTokens?: number | null;
   configuredSupportedModes?: string[];
+  modelSupportedModes?: readonly string[];
 }): InferencePolicyResolution {
   const mode = assistantReasoningModeSchema.parse(input.mode);
   const requestedModelProfileId = input.modelProfileId ?? "configured";
   const configuredTimeoutMs = input.configuredTimeoutMs === undefined
     ? undefined
     : clampConfiguredTimeout(input.configuredTimeoutMs);
+
+  if (input.modelSupportedModes && !input.modelSupportedModes.includes(mode)) {
+    throw new InferencePolicyError(422, "MODEL_PROFILE_MODE_UNSUPPORTED", "当前模型未声明支持该强度档位。");
+  }
 
   if (!isCurrentInferenceProfile(mode)) {
     const profile = legacyProfile(mode);

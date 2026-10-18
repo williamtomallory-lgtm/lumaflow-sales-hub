@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Check, ChevronDown, Cpu, RotateCcw, Settings2, X, Zap } from "lucide-react";
 import type { AssistantModelOption } from "@/lib/contracts/api";
 import { INFERENCE_MODES, inferenceModeLabel, type InferenceMode } from "@/config/inference-ui";
+import { COOPERATIVE_MODES, COOPERATIVE_PROFILE_ID } from "@/config/cooperative-model";
 import styles from "./model-runtime-controls.module.css";
 
 type Props = {
@@ -38,6 +39,9 @@ export function ModelRuntimeControls({ models, modelProfileId, mode, disabled, o
   const modelMenuId = `model-runtime-menu-${useId().replace(/:/g, "")}`;
   const modeMenuId = `${modelMenuId}-effort`;
   const selected = models.find((model) => model.id === modelProfileId);
+  const cooperative = modelProfileId === COOPERATIVE_PROFILE_ID;
+  const modes = cooperative ? COOPERATIVE_MODES : INFERENCE_MODES;
+  const showModeControl = (selected?.supportedModes?.length ?? 0) > 1;
   const families = [...new Set(models.map(familyOf))];
   const readyModels = models.filter((model) => model.installationStatus !== "not-downloaded");
   const pendingModels = models.filter((model) => model.installationStatus === "not-downloaded");
@@ -126,8 +130,8 @@ export function ModelRuntimeControls({ models, modelProfileId, mode, disabled, o
 
   if (compact) {
     const selectedLabel = selected ? modelDisplayLabel(selected) : "等待模型目录";
-    const currentMode = mode ? INFERENCE_MODES.find((item) => item.id === mode) : undefined;
-    const availableModes = INFERENCE_MODES.filter((item) => item.id === "auto" ? Boolean(selected?.supportedModes?.length) : selected?.supportedModes?.includes(item.id));
+    const currentMode = mode ? modes.find((item) => item.id === mode) : undefined;
+    const availableModes = modes.filter((item) => item.id === "auto" ? Boolean(selected?.supportedModes?.length) : selected?.supportedModes?.includes(item.id));
     const modeIndex = Math.max(0, availableModes.findIndex((item) => item.id === mode));
     const modeProgress = availableModes.length > 1 ? modeIndex / (availableModes.length - 1) * 100 : 0;
 
@@ -188,7 +192,7 @@ export function ModelRuntimeControls({ models, modelProfileId, mode, disabled, o
           </dialog>
         </div>
 
-        {currentMode && onModeChange && <div className={styles.compactAnchor} ref={compactModeAnchor}>
+        {showModeControl && currentMode && onModeChange && <div className={styles.compactAnchor} ref={compactModeAnchor}>
           <button
             type="button"
             className={`${styles.compactPill} ${styles.effortPill}`}
@@ -238,7 +242,7 @@ export function ModelRuntimeControls({ models, modelProfileId, mode, disabled, o
                 {availableModes.map((item, index) => <span key={item.id} className={index === modeIndex ? styles.effortTickCurrent : index < modeIndex ? styles.effortTickActive : ""} />)}
               </div>
             </div>
-            <p className={styles.compactCaveat} title={`${currentMode.detail} 三档会调整指令、生成上限与超时；通用 Bonsai 接口未提供可验证的原生思考开关。`} aria-label={`${currentMode.detail} 三档会调整指令、生成上限与超时；通用 Bonsai 接口未提供可验证的原生思考开关。`}>调整生成预算与等待时间</p>
+            <p className={styles.compactCaveat} title={cooperative ? currentMode.detail : `${currentMode.detail} 三档会调整指令、生成上限与超时；通用 Bonsai 接口未提供可验证的原生思考开关。`} aria-label={cooperative ? currentMode.detail : `${currentMode.detail} 三档会调整指令、生成上限与超时；通用 Bonsai 接口未提供可验证的原生思考开关。`}>{cooperative ? currentMode.detail : "调整生成预算与等待时间"}</p>
           </dialog>
         </div>}
       </div>
@@ -247,16 +251,16 @@ export function ModelRuntimeControls({ models, modelProfileId, mode, disabled, o
 
   return <section className={styles.root} aria-label="模型与推理配置">
     <div className={styles.toolbar}>
-      <span><Cpu size={16} /> {family} · {selected ? sizeLabel(selected) : "等待模型目录"}{mode ? ` · ${inferenceModeLabel(mode)}` : ""}</span>
+      <span><Cpu size={16} /> {family} · {selected ? sizeLabel(selected) : "等待模型目录"}{showModeControl && mode ? ` · ${inferenceModeLabel(mode)}` : ""}</span>
       <button type="button" disabled={disabled || !models.length} onClick={() => setOpened(true)}><Settings2 size={15} /> 模型与 Size</button>
     </div>
-    {mode && onModeChange && <div className={styles.modes} role="group" aria-label="推理强度">
-      {INFERENCE_MODES.map((item) => {
+    {showModeControl && mode && onModeChange && <div className={styles.modes} role="group" aria-label="推理强度">
+      {modes.map((item) => {
         const available = item.id === "auto" ? Boolean(selected?.supportedModes?.length) : selected?.supportedModes?.includes(item.id);
         return <button type="button" key={item.id} aria-pressed={mode === item.id} disabled={disabled || !available} title={available ? item.detail : "请先连接支持此模式的模型"} onClick={() => chooseMode(item.id)}><strong>{item.label}</strong><small>{item.subtitle}</small></button>;
       })}
     </div>}
-    {mode && <p className={styles.note}>{INFERENCE_MODES.find((item) => item.id === mode)?.detail} 长答案会自动续写；实际使用服务端所选模型。</p>}
+    {showModeControl && mode && <p className={styles.note}>{modes.find((item) => item.id === mode)?.detail} 长答案会自动续写；实际使用服务端所选模型。</p>}
     <dialog ref={dialog} aria-label="模型与 Size 设置" className={styles.dialog} onClose={() => setOpened(false)} onCancel={() => setOpened(false)} onClick={(event) => { if (event.target === event.currentTarget) setOpened(false); }}>
       <header><div><small>本地模型设置</small><h2>选择模型与参数规模</h2></div><button type="button" aria-label="关闭模型设置" onClick={() => setOpened(false)}><X size={20} /></button></header>
       <div className={styles.selects}>

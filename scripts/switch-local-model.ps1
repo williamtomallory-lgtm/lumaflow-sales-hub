@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('configured')]
+    [ValidateSet('configured', 'muse', 'strata')]
     [string]$Profile,
     [int]$TimeoutSeconds = 90,
     [switch]$NoWait,

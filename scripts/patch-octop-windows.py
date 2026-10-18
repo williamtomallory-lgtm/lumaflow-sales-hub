@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Apply the pinned Octop Windows ConPTY compatibility patch.
+"""Apply the pinned Octop Windows compatibility patches.
 
 The pinned Octop release only enables the web terminal on POSIX because its
-original implementation calls pty, os.write and killpg. This patch keeps that
-implementation untouched on POSIX and adds a small adapter around pywinpty for
-Windows. It is applied to the installed package (wheel or editable checkout),
-rather than changing repository-tracked upstream code.
+original implementation calls pty, os.write and killpg. The terminal patch
+keeps that implementation untouched on POSIX and adds a small adapter around
+pywinpty for Windows. The portable-memory patch makes migration use the
+agent workspace's SQLite file instead of octop-memory's Unix-style default
+path. Both patches are applied to the installed package (wheel or editable
+checkout), rather than changing repository-tracked upstream code.
 """
 
 from __future__ import annotations
@@ -26,9 +28,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PYTHON = REPO_ROOT / ".local-runtime" / "octop" / "venv" / "Scripts" / "python.exe"
 OCTOP_VERSION = "1.0.2b7"
 PYWINPTY_VERSION = "2.0.15"
-PATCH_VERSION = "2"
+PATCH_VERSION = "3"
 PATCH_MARKER = "LUMAFLOW_OCTOP_WINDOWS_CONPTY_PATCH_V1"
 UPSTREAM_TERMINAL_SHA256 = "6eea7517fd546b83e9417a1b6dbf068b74b8a8c4fab601e6ef48e608d08576cc"
+MEMORY_PATCH_MARKER = "LUMAFLOW_OCTOP_WINDOWS_PORTABLE_MEMORY_PATCH_V1"
+UPSTREAM_MEMORY_PORTABLE_SHA256 = "774410b21e1a88233d413611b7cddfe870bbd9b0aa9a0345ada5ed1b983e80ff"
 
 
 class PatchError(RuntimeError):
@@ -77,6 +81,34 @@ def target_terminal_path(python: Path) -> Path:
     path = Path(raw[-1]).resolve()
     if not path.is_file() or path.name != "terminal.py":
         die(f"invalid Octop terminal.py path: {path}")
+    return path
+
+
+def target_memory_portable_path(python: Path) -> Path:
+    """Resolve memory_portable.py through the target interpreter."""
+    code = (
+        "import importlib.util\n"
+        "p=importlib.util.find_spec('octop.api.routers.memory_portable')\n"
+        "if p is None or not p.origin: raise SystemExit('memory_portable module not found')\n"
+        "print(p.origin)"
+    )
+    try:
+        result = subprocess.run(
+            [str(python), "-c", code],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=clean_network_env(),
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", "") or str(exc)
+        die(f"cannot locate Octop memory_portable.py: {detail.strip()}")
+    raw = result.stdout.strip().splitlines()
+    if not raw:
+        die("target Python returned no Octop memory_portable.py path")
+    path = Path(raw[-1]).resolve()
+    if not path.is_file() or path.name != "memory_portable.py":
+        die(f"invalid Octop memory_portable.py path: {path}")
     return path
 
 
@@ -416,6 +448,63 @@ def apply_text_patch(original: str) -> str:
     return patched
 
 
+def apply_memory_text_patch(original: str) -> str:
+    """Point portable-memory adopt at the managed agent's SQLite file."""
+    if MEMORY_PATCH_MARKER in original:
+        return original
+
+    old_setup = (
+        "        from octop_memory.operations.migration.portable import adopt\n"
+        "\n"
+        "        # Write the uploaded file to a temp file\n"
+    )
+    new_setup = (
+        "        from octop_memory.operations.migration.portable import adopt\n"
+        "\n"
+        "        # LUMAFLOW_OCTOP_WINDOWS_PORTABLE_MEMORY_PATCH_V1\n"
+        "        # octop-memory's default ~/.octop/agents path is not the managed\n"
+        "        # runtime workspace on Windows. Use the same resolved SQLite file as\n"
+        "        # the normal Octop memory API so dry-run and adopt exercise the agent\n"
+        "        # that the caller selected.\n"
+        "        workspace = resolve_agent_workspace_dir(server, agent_id)\n"
+        "        cfg = _agent_config_dict(server, agent_id)\n"
+        "        _namespace, _backend, backend_config = open_memory_kwargs(\n"
+        "            agent_id=agent_id,\n"
+        "            cfg=cfg,\n"
+        "            octop_config=server.services.config,\n"
+        "            workspace_dir=workspace,\n"
+        "        )\n"
+        "        target_db_path = Path(\n"
+        "            (backend_config or {}).get(\"db_path\")\n"
+        "            or memory_db_path_for_cfg(workspace, cfg)\n"
+        "        ).expanduser()\n"
+        "\n"
+        "        # Write the uploaded file to a temp file\n"
+    )
+    if old_setup not in original:
+        die("memory_portable.py does not match pinned Octop: adopt setup not found")
+    patched = original.replace(old_setup, new_setup, 1)
+
+    old_call = (
+        "                on_conflict=on_conflict,\n"
+        "                host_rewrite=host_rewrite,\n"
+        "                dry_run=dry_run,\n"
+    )
+    new_call = (
+        "                on_conflict=on_conflict,\n"
+        "                host_rewrite=host_rewrite,\n"
+        "                target_db_path=target_db_path,\n"
+        "                dry_run=dry_run,\n"
+    )
+    if old_call not in patched:
+        die("memory_portable.py does not match pinned Octop: adopt call not found")
+    patched = patched.replace(old_call, new_call, 1)
+
+    if MEMORY_PATCH_MARKER not in patched or "target_db_path=target_db_path" not in patched:
+        die("portable-memory patch insertion did not complete")
+    return patched
+
+
 def write_metadata(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -436,64 +525,110 @@ def apply_patch(
     if os.name != "nt":
         return {
             "status": "skipped",
-            "reason": "Windows ConPTY patch is only needed on Windows",
+            "reason": "Octop Windows compatibility patches are only needed on Windows",
             "python": str(python),
         }
     if not python.is_file():
         die(f"target Python does not exist: {python}")
     dependency = ensure_pywinpty(python, install=install_dependency, offline=offline)
+
     terminal = target_terminal_path(python)
-    original_bytes = terminal.read_bytes()
-    original_hash = sha256_bytes(original_bytes)
+    terminal_bytes = terminal.read_bytes()
+    terminal_hash = sha256_bytes(terminal_bytes)
     # The upstream source may be checked out with CRLF on Windows; the
     # transformation itself is line-ending neutral and writes canonical LF.
-    original_text = original_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
-    if PATCH_MARKER in original_text:
-        if original_hash == "6f1b4c1ccbdafbe3a9f08ebc012a8f3fbc8c3cd3b30bf6cbbb96b1f0b4d83c80":
+    terminal_text = terminal_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    terminal_status = "pending"
+    if PATCH_MARKER in terminal_text:
+        if terminal_hash == "6f1b4c1ccbdafbe3a9f08ebc012a8f3fbc8c3cd3b30bf6cbbb96b1f0b4d83c80":
             prior = terminal.with_name(f"{terminal.name}.octop-upstream-{UPSTREAM_TERMINAL_SHA256[:12]}.bak")
             if not prior.is_file() or sha256_bytes(prior.read_bytes()) != UPSTREAM_TERMINAL_SHA256:
                 die("cannot upgrade ConPTY without the verified original backup")
-            original_bytes = prior.read_bytes()
-            original_hash = UPSTREAM_TERMINAL_SHA256
-            original_text = original_bytes.decode("utf8").replace("\r\n", "\n")
+            terminal_bytes = prior.read_bytes()
+            terminal_hash = UPSTREAM_TERMINAL_SHA256
+            terminal_text = terminal_bytes.decode("utf8").replace("\r\n", "\n")
         else:
-            return {
-            "status": "already-applied",
-            "patchVersion": PATCH_VERSION,
-            "python": str(python),
-            "terminal": str(terminal),
-            "terminalSha256": original_hash,
-            "dependency": dependency,
-            }
-    if original_hash != UPSTREAM_TERMINAL_SHA256 and not force:
-        die(
-            "Octop terminal.py SHA-256 does not match pinned version; "
-            "review the release first or use --force explicitly."
+            terminal_status = "already-applied"
+
+    terminal_backup: Path | None = None
+    if terminal_status != "already-applied":
+        if terminal_hash != UPSTREAM_TERMINAL_SHA256 and not force:
+            die(
+                "Octop terminal.py SHA-256 does not match pinned version; "
+                "review the release first or use --force explicitly."
+            )
+        patched_text = apply_text_patch(terminal_text)
+        compile(patched_text, str(terminal), "exec")
+        terminal_backup = terminal.with_name(
+            f"{terminal.name}.octop-upstream-{terminal_hash[:12]}.bak"
         )
-    patched_text = apply_text_patch(original_text)
-    compile(patched_text, str(terminal), "exec")
-    backup = terminal.with_name(
-        f"{terminal.name}.octop-upstream-{original_hash[:12]}.bak"
-    )
-    if not backup.exists():
-        shutil.copy2(terminal, backup)
-    with terminal.open("w", encoding="utf-8", newline="") as handle:
-        handle.write(patched_text)
-    patched_hash = sha256_bytes(terminal.read_bytes())
+        if not terminal_backup.exists():
+            shutil.copy2(terminal, terminal_backup)
+        with terminal.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(patched_text)
+        terminal_hash = sha256_bytes(terminal.read_bytes())
+        terminal_status = "applied"
+
+    memory_portable = target_memory_portable_path(python)
+    memory_bytes = memory_portable.read_bytes()
+    memory_hash = sha256_bytes(memory_bytes)
+    memory_text = memory_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    memory_status = "already-applied" if MEMORY_PATCH_MARKER in memory_text else "pending"
+    memory_backup: Path | None = None
+    if memory_status != "already-applied":
+        if memory_hash != UPSTREAM_MEMORY_PORTABLE_SHA256 and not force:
+            die(
+                "Octop memory_portable.py SHA-256 does not match pinned version; "
+                "review the release first or use --force explicitly."
+            )
+        patched_memory_text = apply_memory_text_patch(memory_text)
+        compile(patched_memory_text, str(memory_portable), "exec")
+        memory_backup = memory_portable.with_name(
+            f"{memory_portable.name}.octop-upstream-{memory_hash[:12]}.bak"
+        )
+        if not memory_backup.exists():
+            shutil.copy2(memory_portable, memory_backup)
+        with memory_portable.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(patched_memory_text)
+        memory_hash = sha256_bytes(memory_portable.read_bytes())
+        memory_status = "applied"
+
     metadata = {
-        "status": "applied",
+        "status": (
+            "applied"
+            if "applied" in {terminal_status, memory_status}
+            else "already-applied"
+        ),
         "patchVersion": PATCH_VERSION,
         "octopVersion": OCTOP_VERSION,
-        "upstreamTerminalSha256": original_hash,
-        "patchedTerminalSha256": patched_hash,
+        "upstreamTerminalSha256": UPSTREAM_TERMINAL_SHA256,
+        "patchedTerminalSha256": terminal_hash,
         "terminal": str(terminal),
-        "backup": str(backup),
+        "terminalStatus": terminal_status,
+        "backup": str(terminal_backup) if terminal_backup else None,
         "python": str(python),
         "dependency": dependency,
+        "memoryPortablePatch": {
+            "status": memory_status,
+            "upstreamMemoryPortableSha256": UPSTREAM_MEMORY_PORTABLE_SHA256,
+            "patchedMemoryPortableSha256": memory_hash,
+            "memoryPortable": str(memory_portable),
+            "backup": str(memory_backup) if memory_backup else None,
+        },
         "appliedAt": int(time.time()),
     }
-    marker = terminal.with_name("terminal.py.octop-windows-patch.json")
-    write_metadata(marker, metadata)
+    write_metadata(
+        terminal.with_name("terminal.py.octop-windows-patch.json"),
+        metadata,
+    )
+    write_metadata(
+        memory_portable.with_name("memory_portable.py.octop-windows-patch.json"),
+        metadata["memoryPortablePatch"] | {
+            "patchVersion": PATCH_VERSION,
+            "octopVersion": OCTOP_VERSION,
+            "python": str(python),
+        },
+    )
     return metadata
 
 
@@ -503,20 +638,35 @@ def check_patch(python: Path) -> dict[str, Any]:
     if not python.is_file():
         die(f"target Python does not exist: {python}")
     terminal = target_terminal_path(python)
-    data = terminal.read_bytes()
-    text = data.decode("utf-8", errors="replace")
+    terminal_data = terminal.read_bytes()
+    terminal_text = terminal_data.decode("utf-8", errors="replace")
+    memory_portable = target_memory_portable_path(python)
+    memory_data = memory_portable.read_bytes()
+    memory_text = memory_data.decode("utf-8", errors="replace")
     dependency = ensure_pywinpty(python, install=False, offline=False)
+    terminal_applied = PATCH_MARKER in terminal_text
+    memory_applied = MEMORY_PATCH_MARKER in memory_text
+    if terminal_applied and memory_applied:
+        status = "applied"
+    elif terminal_applied or memory_applied:
+        status = "partial"
+    else:
+        status = "not-applied"
     return {
-        "status": "applied" if PATCH_MARKER in text else "not-applied",
+        "status": status,
         "terminal": str(terminal),
-        "terminalSha256": sha256_bytes(data),
+        "terminalStatus": "applied" if terminal_applied else "not-applied",
+        "terminalSha256": sha256_bytes(terminal_data),
+        "memoryPortable": str(memory_portable),
+        "memoryPortableStatus": "applied" if memory_applied else "not-applied",
+        "memoryPortableSha256": sha256_bytes(memory_data),
         "dependency": dependency,
     }
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Apply Octop Windows ConPTY compatibility patch"
+        description="Apply Octop Windows compatibility patches"
     )
     parser.add_argument("--python", type=Path, default=DEFAULT_PYTHON)
     parser.add_argument("--apply", action="store_true")
@@ -525,7 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="allow an unrecognised terminal.py hash",
+        help="allow unrecognised pinned Octop source hashes",
     )
     parser.add_argument(
         "--no-install",

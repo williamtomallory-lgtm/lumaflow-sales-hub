@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useState } from "react";
+import { StrictMode, useState } from "react";
 import { testSnapshot } from "@/test/fixtures";
 import { buildDashboardSummary } from "@/lib/data-snapshot";
 import { SalesHub } from "./sales-hub";
@@ -30,6 +30,12 @@ beforeEach(() => { vi.stubGlobal("scrollTo", vi.fn()); });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe("unified Chat-AI navigation", () => {
+  it("opens a Work deep link even when Strict Mode replays the navigation effect", async () => {
+    window.history.replaceState(null, "", "/?work=1");
+    render(<StrictMode><SalesHub /></StrictMode>);
+    await screen.findByText("work", { selector: '[data-testid="unified-chat"]' });
+    expect(window.location.search).toBe("");
+  });
   it("shows recent/project navigation only on Chat-AI and keeps reminders above the profile", () => {
     render(<SalesHub />);
     const panel = screen.getByRole("region", { name: "项目与对话记录" });

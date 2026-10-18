@@ -18,6 +18,8 @@ if ($StartBonsai) { & (Join-Path $PSScriptRoot 'manage-local-model.ps1') -Profil
 $logDirectory = Join-Path $projectRoot '.local-data\logs'
 New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+& (Join-Path $PSScriptRoot 'start-muse-cloud.ps1') -NodePath $node.NodePath
+& (Join-Path $PSScriptRoot 'start-muse-cooperative.ps1') -NodePath $node.NodePath
 function Test-Service([string]$Url) {
     try { $null = Invoke-RestMethod -Uri $Url -TimeoutSec 3; return $true } catch { return $false }
 }

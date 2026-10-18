@@ -29,7 +29,7 @@ import type { AppDataSnapshot } from "@/lib/data-snapshot";
 import type { Product } from "@/lib/catalog";
 import { FollowupView } from "./crm-views";
 import { KnowledgeHub as KnowledgeBaseView } from "./knowledge-hub";
-import { AgentWorkspace } from "./agent-workspace";
+import { ConcurrentAgentWorkspace } from "./concurrent-agent-workspace";
 import { AgentManagement } from "./agent-management";
 import { WechatAgentWorkspace } from "./wechat-agent-workspace";
 import { ProjectSidebar, ProjectWorkspace, type HistoryCategory } from "./project-workspace";
@@ -100,8 +100,13 @@ function SalesHubWorkspace({ initialData, generatedAt, refreshing, onRefresh }: 
       next = "followup";
       url.searchParams.delete("followup");
     } else return;
-    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
-    const timer = window.setTimeout(() => { setView(next); if (next === "salesAssistant") window.dispatchEvent(new CustomEvent("lumaflow-history-category-changed", { detail: { category: "work" } })); }, 0);
+    // Consume the link only when navigation runs; Strict Mode may cancel the
+    // first effect before its timer fires.
+    const timer = window.setTimeout(() => {
+      window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+      setView(next);
+      if (next === "salesAssistant") window.dispatchEvent(new CustomEvent("lumaflow-history-category-changed", { detail: { category: "work" } }));
+    }, 0);
     return () => window.clearTimeout(timer);
   }, []);
   const meta = VIEW_META[view];
@@ -266,7 +271,7 @@ function SalesHubWorkspace({ initialData, generatedAt, refreshing, onRefresh }: 
 
           {view === "knowledge" && <KnowledgeBaseView key={`knowledge-${knowledgeSearchVersion}`} products={catalog} assets={catalogAssets} dataSource={initialData.source} initialQuery={globalQuery} section={knowledgeSection} onSectionChange={setKnowledgeSection} kitProductId={kitProductId} onOpenProduct={setSelectedProduct} onWork={() => navigate("salesAssistant")} onToast={showToast} />}
           {view === "agents" && <AgentManagement onWork={(agentId) => { try { localStorage.setItem("lumaflow.agent.id", agentId); } catch {} navigate("salesAssistant"); }} onWechatWork={openWechatWork} onToast={showToast} />}
-          {isChat && projectPage && projectId ? <ProjectWorkspace key={projectId} projectId={projectId} onNewChat={(id, experience) => startProjectChat(id, undefined, experience)} onOpenChat={(chatId, id) => startProjectChat(id, chatId)} onBack={() => navigate("assistant")} onToast={showToast} /> : isChat && wechatWork ? <WechatAgentWorkspace onBack={() => navigate("agents")} onToast={showToast} historyPortalTarget={historyHost} newConversationSignal={newWechatConversationSignal} requestedConversation={requestedWechatConversation} onExperienceChange={(next) => next === "image" ? openImageWorkspace() : navigate(next === "chat" ? "assistant" : "salesAssistant")} /> : isChat && <AgentWorkspace key={`${view}-${newChatVersion}`} products={catalog} assets={catalogAssets} customers={initialData.customers} initialExperience={workspaceCategory === "image" ? "chat" : view === "salesAssistant" ? "work" : "chat"} initialImageMode={workspaceCategory === "image"} initialMessage={workspaceCategory !== "image" && view === "salesAssistant" ? "" : globalQuery} preferredRoleId={workspaceCategory !== "image" && view === "salesAssistant" ? "sales-review" : undefined} selectAllKnowledge={workspaceCategory !== "image" && view === "salesAssistant"} onOpenProduct={setSelectedProduct} onOpenKnowledge={() => navigate("knowledge")} onToast={showToast} onAddToKit={openSalesKit} historyPortalTarget={historyHost} onOpenWechat={openWechatWork} projectId={projectId} initialChatId={initialChatId} onOpenProject={openProject} />}
+          {isChat && projectPage && projectId ? <ProjectWorkspace key={projectId} projectId={projectId} onNewChat={(id, experience) => startProjectChat(id, undefined, experience)} onOpenChat={(chatId, id) => startProjectChat(id, chatId)} onBack={() => navigate("assistant")} onToast={showToast} /> : isChat && wechatWork ? <WechatAgentWorkspace onBack={() => navigate("agents")} onToast={showToast} historyPortalTarget={historyHost} newConversationSignal={newWechatConversationSignal} requestedConversation={requestedWechatConversation} onExperienceChange={(next) => next === "image" ? openImageWorkspace() : navigate(next === "chat" ? "assistant" : "salesAssistant")} /> : isChat && <ConcurrentAgentWorkspace conversationKey={`${view}-${newChatVersion}`} products={catalog} assets={catalogAssets} customers={initialData.customers} initialExperience={workspaceCategory === "image" ? "chat" : view === "salesAssistant" ? "work" : "chat"} initialImageMode={workspaceCategory === "image"} initialMessage={workspaceCategory !== "image" && view === "salesAssistant" ? "" : globalQuery} preferredRoleId={workspaceCategory !== "image" && view === "salesAssistant" ? "sales-review" : undefined} selectAllKnowledge={workspaceCategory !== "image" && view === "salesAssistant"} onOpenProduct={setSelectedProduct} onOpenKnowledge={() => navigate("knowledge")} onToast={showToast} onAddToKit={openSalesKit} historyPortalTarget={historyHost} onOpenWechat={openWechatWork} projectId={projectId} initialChatId={initialChatId} onOpenProject={openProject} />}
           {view === "followup" && <FollowupView customers={initialData.customers} tasks={initialData.followupTasks} onToast={showToast} />}
         </section>
       </main>

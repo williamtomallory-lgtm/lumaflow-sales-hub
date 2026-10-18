@@ -20,7 +20,7 @@ export const workRunSchema = z.object({
     agentId: z.string().max(100).optional(),
     state: z.enum(["running", "succeeded", "failed"]),
     summary: z.string().max(2000),
-    facts: z.array(z.object({ kind: z.enum(["file-read", "file-write", "file-delete", "command", "analysis"]), path: z.string().max(2000).optional(), preview: z.string().max(600).optional(), fileSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(), exitCode: z.number().int().optional() }).strict()).max(8).optional(),
+    facts: z.array(z.object({ kind: z.enum(["file-read", "file-write", "file-delete", "command", "analysis", "web-source", "computer-action"]), path: z.string().max(2000).optional(), guestPath: z.string().max(2000).optional(), action: z.string().max(120).optional(), state: z.string().max(80).optional(), url: z.string().url().max(2000).optional(), title: z.string().max(240).optional(), preview: z.string().max(600).optional(), fileSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(), exitCode: z.number().int().optional() }).strict()).max(8).optional(),
   }).strict()).max(80),
   updatedAt: z.string().datetime(),
   outcome: z.object({ verdict: z.enum(["checked", "partial", "uncertain"]), source: z.enum(["local-model", "rules"]), checks: z.array(z.object({ title: z.string().max(180), state: z.enum(["passed", "failed", "unknown"]), evidenceIds: z.array(z.string().uuid()).max(8) }).strict()).max(24), missing: z.array(z.string().max(240)).max(8) }).strict().optional(),

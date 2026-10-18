@@ -1,6 +1,7 @@
 import "server-only";
 
 import { randomUUID } from "node:crypto";
+import { defaultAssistantName } from "@/config/assistant-identity";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { ApiHttpError } from "./api-security";
@@ -185,7 +186,7 @@ function parseAgent(value: unknown): CowAgentProfile | null {
     : [];
   return {
     id,
-    name,
+    name: defaultAssistantName(id, name),
     workspace,
     enabled: item.enabled !== false,
     type: item.type === "wechat" || (!item.type && (item.agent_type === "weixin_personal" || item.agent_type === "wecom_group")) ? "wechat" : "local",

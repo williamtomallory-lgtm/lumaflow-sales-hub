@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "local:muse-glimmer-iq2-xxs",
+  "label": "Muse Glimmer 30B IQ2_XXS (experimental)",
+  "model": "muse-glimmer-30b-iq2-xxs",
+  "family": "Muse Glimmer",
+  "parameterSizeB": 30,
+  "description": "Muse Glimmer 30B IQ2_XXS text-only GGUF; local experimental endpoint; tool calling requires acceptance.",
+  "baseURL": "http://127.0.0.1:8082/v1",
+  "backend": "openai-compatible",
+  "runtime": "llama-cpp",
+  "contextTokens": 16384,
+  "maxOutputTokens": 4096,
+  "installationStatus": "not-downloaded",
+  "vision": false,
+  "dflash": false,
+  "weights": {
+    "repository": "NANI-Nithin/Muse-Glimmer-30B-GGUF",
+    "revision": "41bbbd5e5a815ad2274f9a123b80777eb462c8d2",
+    "filename": "Muse-Glimmer-30B-IQ2_XXS.gguf",
+    "bytes": 7955169408,
+    "sha256": "2e45e0543b9fb9a724763966e4ed3198f74d7071f68ce2473285f381e9c99739",
+    "url": "https://huggingface.co/NANI-Nithin/Muse-Glimmer-30B-GGUF/resolve/41bbbd5e5a815ad2274f9a123b80777eb462c8d2/Muse-Glimmer-30B-IQ2_XXS.gguf"
+  },
+  "runtimePackage": {
+    "name": "llama.cpp",
+    "version": "b11635",
+    "cuda": "12.4",
+    "binaryZip": {
+      "filename": "llama-b11635-bin-win-cuda-12.4-x64.zip",
+      "bytes": 266565529,
+      "sha256": "5966ee9a338b8095dada51b780b564ff43f062dd81add1747f5932a64cb37bc2"
+    },
+    "cudartZip": {
+      "filename": "cudart-llama-bin-win-cuda-12.4-x64.zip",
+      "bytes": 391443627,
+      "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"
+    },
+    "releaseUrl": "https://github.com/ggml-org/llama.cpp/releases/tag/b11635"
+  }
+}

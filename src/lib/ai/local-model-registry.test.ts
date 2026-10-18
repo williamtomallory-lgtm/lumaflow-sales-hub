@@ -10,6 +10,8 @@ vi.mock("server-only", () => ({}));
 let folder: string;
 const profile = { id: "local:strata-coder", label: "Qwen3.8 Flash Next Coder", model: "qwen3.8-flash-next-coder-iq1_m",
   baseURL: "http://127.0.0.1:8080/v1", backend: "strata", runtime: "strata", installationStatus: "ready" };
+const museProfile = { id: "local:muse-glimmer-iq2-xxs", label: "Muse Glimmer 30B · IQ2_XXS（实验）", model: "muse-glimmer-30b-iq2-xxs",
+  baseURL: "http://127.0.0.1:8082/v1", backend: "openai-compatible", runtime: "llama-cpp", installationStatus: "ready" };
 function save(entries: unknown[]) { writeFileSync(path.join(folder, "models.json"), JSON.stringify(entries)); }
 beforeEach(() => {
   folder = mkdtempSync(path.join(tmpdir(), "lumaflow-model-registry-"));
@@ -45,6 +47,23 @@ it("does not call an unloaded Strata server ready just because it lists a model"
   vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.endsWith("/health")
     ? { service: "strata", loaded: false, model: profile.model } : { data: [{ id: profile.model }] })));
   expect(await getModelHealth(profile.id)).toMatchObject({ reachable: false });
+});
+
+it("accepts the pinned Muse llama.cpp profile only on its own loopback endpoint", async () => {
+  save([museProfile]);
+  vi.stubEnv("LLM_VISIBLE_PROFILES", museProfile.id);
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ data: [{ id: museProfile.model }] })));
+  expect(getLocalModelProfiles()).toMatchObject([museProfile]);
+  expect(await getModelHealth(museProfile.id)).toMatchObject({ model: museProfile.model, reachable: true });
+  expect((await getModelOptions())[0]).toMatchObject({ id: museProfile.id, family: "本地模型", installationStatus: "ready" });
+  for (const bad of [
+    { ...museProfile, baseURL: "http://127.0.0.1:8081/v1" },
+    { ...museProfile, model: "other-model" },
+    { ...museProfile, runtime: "strata" },
+  ]) {
+    save([bad]);
+    expect(() => getLocalModelProfiles()).toThrow();
+  }
 });
 
 it("ignores an unknown default and hides the local file on hosted deployments", () => {

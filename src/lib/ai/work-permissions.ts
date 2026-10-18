@@ -3,6 +3,11 @@ import type { CowAgentProfile } from "../contracts/cowagent-agent";
 export type WorkPermissions = NonNullable<CowAgentProfile["permissions"]>;
 export type WorkAccess = "none" | "read" | "write" | "full";
 
+export function canRunWorkPython(permissions?: WorkPermissions): boolean {
+  return Boolean(permissions?.read && permissions.create && permissions.modify && permissions.tools);
+}
+
+
 /** Older CowAgent profiles without flags get the smallest useful Work access. */
 export function workAccess(permissions?: WorkPermissions): WorkAccess {
   if (!permissions) return "read";

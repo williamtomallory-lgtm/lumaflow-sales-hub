@@ -32,12 +32,37 @@ describe('mandatory evidence retrieval', () => {
   });
   it('uses internet without reading private files for an unrelated flight query', async () => {
     const result=await collectAnswerEvidence({ text:'今天去北京的机票',source:'web',documentIds:[] });
-    expect(searchWeb).toHaveBeenCalledExactlyOnceWith('今天去北京的机票');
+    expect(searchWeb).toHaveBeenCalledExactlyOnceWith('今天去北京的机票', undefined);
     expect(getKnowledgeTextById).not.toHaveBeenCalled();expect(getDataSnapshot).not.toHaveBeenCalled();
     expect(result?.calls[0].toolName).toBe('webSearch');
   });
   it('keeps mixed private evidence out of automatic internet requests', async () => {
     await collectAnswerEvidence({ text:'合同付款金额和今天汇率',source:'mixed',documentIds:['authorized'] });
     expect(searchWeb).not.toHaveBeenCalled();expect(getKnowledgeTextById).toHaveBeenCalledWith('authorized');
+  });
+  it('returns actual source links and bounded excerpts when summary is unavailable', async () => {
+    vi.mocked(searchWeb).mockResolvedValueOnce([{ title: '肇庆市政府非遗公告', url: 'https://www.zhaoqing.gov.cn/example', content: '这是实际公告的节选。'.repeat(800) }]);
+    const result = await collectAnswerEvidence({ text:'肇庆市第一批非物质文化遗产',source:'web',documentIds:[],readOnlyWeb:true,contextBudget:3500 });
+    expect(result?.fallback).toContain('[肇庆市政府非遗公告](https://www.zhaoqing.gov.cn/example)');
+    expect(result?.fallback).toContain('这是实际公告的节选');
+    expect(result?.fallback).toContain('完整名单');
+    expect(result?.instructions.length).toBeLessThan(4200);
+    expect(result?.readOnlyWeb).toBe(true);
+    expect(searchWeb).toHaveBeenCalledTimes(1);
+  });
+  it('preserves cancellation without inventing a failed or successful search', async () => {
+    const controller=new AbortController(); controller.abort();
+    await expect(collectAnswerEvidence({text:'肇庆非遗',source:'web',documentIds:[],signal:controller.signal})).rejects.toThrow();
+    expect(searchWeb).not.toHaveBeenCalled();
+  });
+  it('does not send an explicitly selected private document request online even if its source was mislabelled', async () => {
+    await collectAnswerEvidence({text:'非遗内部材料',source:'web',documentIds:['private']});
+    expect(searchWeb).not.toHaveBeenCalled();
+  });
+  it('reports no matching excerpts and failed requests honestly', async () => {
+    vi.mocked(searchWeb).mockResolvedValueOnce([]);
+    expect((await collectAnswerEvidence({text:'肇庆非遗',source:'web',documentIds:[]}))?.fallback).toContain('没有返回可核对的网页来源');
+    vi.mocked(searchWeb).mockRejectedValueOnce(new Error('offline'));
+    expect((await collectAnswerEvidence({text:'肇庆非遗',source:'web',documentIds:[]}))?.fallback).toContain('互联网查询失败');
   });
 });

@@ -1,6 +1,6 @@
 import "server-only";
 
-import { assistantInferenceProfileSchema, assistantModelProfileIdSchema, builtinModelProfileIdSchema, type AssistantModelProfileId } from "../contracts/api";
+import { assistantInferenceProfileSchema, assistantModelProfileIdSchema, builtinModelProfileIdSchema, type AssistantInferenceProfile, type AssistantModelProfileId } from "../contracts/api";
 import { DEFAULT_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS, MIN_MAX_OUTPUT_TOKENS, type ModelBackend } from "./model-options";
 import { getLocalModelProfile, getLocalModelProfiles } from "./local-model-registry";
 
@@ -17,7 +17,7 @@ export const LOCAL_MODEL_ID = LOCAL_QWEN3_8B_MODEL_ID;
 export function isManagedLocalModel(profileId: string) {
   if (process.env.LOCAL_MODEL_SWITCHING !== "true" || process.platform !== "win32" || process.env.VERCEL === "1") return false;
   const local = getLocalModelProfile(profileId);
-  if (local) return local.runtime === "strata" && local.installationStatus === "ready";
+  if (local) return (local.runtime === "strata" || local.runtime === "llama-cpp") && local.installationStatus === "ready";
   return profileId === "configured" && process.env.LLM_MODEL?.trim() === "ternary-bonsai-2-27b"
     && process.env.LLM_BASE_URL?.trim().replace(/\/$/, "") === "http://127.0.0.1:8081/v1";
 }
@@ -54,6 +54,17 @@ export function configuredSupportedModes() {
     const currentMode = parsed.data === "instant" ? "light" : parsed.data === "high" ? "medium" : parsed.data === "extra-high" ? "ultra" : parsed.data;
     return [currentMode];
   }))];
+}
+
+/**
+ * Return a registry-declared capability set for profiles that opt into one.
+ * Undefined deliberately preserves the historical behavior for built-ins and
+ * older local registry entries, whose catalog and request paths expose the
+ * existing Light/Medium/Ultra set.
+ */
+export function getDeclaredModelSupportedModes(profileId: AssistantModelProfileId = "configured"): AssistantInferenceProfile[] | undefined {
+  if (profileId === "configured") return undefined;
+  return getLocalModelProfile(profileId)?.supportedModes;
 }
 
 function remoteOpenAIKeyRequired(baseURL: string | null, backend: string) {
@@ -237,7 +248,7 @@ export async function getModelOptions() {
         contextTokens: config.contextTokens,
         family: metadata.family,
         parameterSizeB: metadata.parameterSizeB,
-        supportedModes: id === "configured" ? configuredSupportedModes() : local ? ["light", "medium", "ultra"] as const : [...MODEL_PROFILES[id as "local-qwen3-8b" | "local-qwen3-14b"].supportedModes],
+        supportedModes: id === "configured" ? configuredSupportedModes() : getDeclaredModelSupportedModes(id) ?? (local ? ["light", "medium", "ultra"] as const : [...MODEL_PROFILES[id as "local-qwen3-8b" | "local-qwen3-14b"].supportedModes]),
         installationStatus: health.reachable ? "ready" as const : local?.installationStatus ?? "ready" as const,
         runtimeManaged: isManagedLocalModel(id),
       };

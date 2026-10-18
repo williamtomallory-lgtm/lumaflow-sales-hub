@@ -11,6 +11,7 @@ const services: Record<string, { port: number; model: string }> = {
   configured: { port: 8081, model: "ternary-bonsai-2-27b" },
   image: { port: 8084, model: "Qwen/Qwen-Image-2.1" },
   "local:strata-coder": { port: 8080, model: "qwen3.8-flash-next-coder-iq1_m" },
+  "local:muse-glimmer-iq2-xxs": { port: 8082, model: "muse-glimmer-30b-iq2-xxs" },
 };
 
 async function canReuseActive(profile: string) {
@@ -39,7 +40,8 @@ function serialize<T>(operation: () => Promise<T>): Promise<T> {
 
 function runManager(profile: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const managerProfile = profile === "local:strata-coder" ? "strata" : profile;
+    const managerProfile = profile === "local:strata-coder" ? "strata"
+      : profile === "local:muse-glimmer-iq2-xxs" ? "muse" : profile;
     const child = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(process.cwd(), "scripts", "manage-local-model.ps1"), "-Profile", managerProfile], {
       cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
     });

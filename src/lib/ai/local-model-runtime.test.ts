@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 
 vi.mock("server-only", () => ({}));
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
-vi.mock("./model-config", () => ({ isManagedLocalModel: (profile: string) => ["configured", "local:strata-coder"].includes(profile) }));
+vi.mock("./model-config", () => ({ isManagedLocalModel: (profile: string) => ["configured", "local:strata-coder", "local:muse-glimmer-iq2-xxs"].includes(profile) }));
 
 let running = "";
 beforeEach(() => {
@@ -21,11 +21,11 @@ beforeEach(() => {
     return child as unknown as ReturnType<typeof spawn>;
   });
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    const port = running === "image" ? "8084" : running === "strata" ? "8080" : "8081";
+    const port = running === "image" ? "8084" : running === "strata" ? "8080" : running === "muse" ? "8082" : "8081";
     if (!url.includes(`:${port}/`)) throw new Error("Connection refused");
     return Response.json(url.endsWith("/health")
       ? { status: "ok", ...(running === "image" ? { quantization: "gguf-q4_k" } : running === "strata" ? { service: "strata", loaded: true } : {}) }
-      : { data: [{ id: running === "image" ? "Qwen/Qwen-Image-2.1" : running === "strata" ? "qwen3.8-flash-next-coder-iq1_m" : "ternary-bonsai-2-27b" }] });
+      : { data: [{ id: running === "image" ? "Qwen/Qwen-Image-2.1" : running === "strata" ? "qwen3.8-flash-next-coder-iq1_m" : running === "muse" ? "muse-glimmer-30b-iq2-xxs" : "ternary-bonsai-2-27b" }] });
   }));
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -50,6 +50,17 @@ it("reuses the healthy selected worker and reloads it after a real disconnect", 
   expect(spawn).toHaveBeenCalledTimes(1);
   vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Connection refused")));
   await runtime.ensureLocalModel("configured");
+  expect(spawn).toHaveBeenCalledTimes(2);
+});
+
+it("maps the Muse experimental profile to the isolated llama.cpp service", async () => {
+  const runtime = await import("./local-model-runtime");
+  const release = await runtime.leaseLocalModel("local:muse-glimmer-iq2-xxs");
+  expect(running).toBe("muse");
+  await expect(runtime.leaseLocalModel("configured")).rejects.toMatchObject({ status: 409 });
+  release();
+  await runtime.ensureLocalModel("configured");
+  expect(running).toBe("configured");
   expect(spawn).toHaveBeenCalledTimes(2);
 });
 

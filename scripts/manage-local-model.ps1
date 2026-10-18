@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('configured', 'image', 'strata')]
+    [ValidateSet('configured', 'image', 'strata', 'muse')]
     [string]$Profile,
     [switch]$Startup,
     [ValidateRange(1, 300)]
@@ -14,6 +14,7 @@ $specs = @{
     configured = @{ Port = 8081; Model = 'ternary-bonsai-2-27b'; Marker = 'Ternary-Bonsai-2-27B-PTQ1_0.gguf'; Name = 'llama-server.exe' }
     image = @{ Port = 8084; Model = 'Qwen/Qwen-Image-2.1'; Marker = 'serve-qwen-image.py'; Name = 'python.exe' }
     strata = @{ Port = 8080; Model = 'qwen3.8-flash-next-coder-iq1_m'; Marker = 'strata\serve\server.py'; Name = 'python.exe' }
+    muse = @{ Port = 8082; Model = 'muse-glimmer-30b-iq2-xxs'; Marker = 'Muse-Glimmer-30B-IQ2_XXS.gguf'; Name = 'llama-server.exe' }
 }
 function Get-Services([string]$Key) {
     $spec = $specs[$Key]
@@ -42,9 +43,10 @@ function Stop-Service([string]$Key) {
     $listeners = @(Get-NetTCPConnection -LocalPort $spec.Port -State Listen -ErrorAction SilentlyContinue)
     if ($listeners.Count) {
         # A request in another tab must finish before its model is unloaded.
-        if ($Key -eq 'configured') {
-            $slots = @(Invoke-RestMethod "http://127.0.0.1:$($spec.Port)/slots" -TimeoutSec 3)
-            if ($slots | Where-Object { $_.is_processing }) { throw 'MODEL_BUSY: Bonsai is answering; retry when it finishes.' }
+        if ($Key -in @('configured', 'muse')) {
+            $slots = Invoke-RestMethod "http://127.0.0.1:$($spec.Port)/slots" -TimeoutSec 3
+            $busySlots = @($slots | Where-Object { $_.is_processing -eq $true })
+            if ($busySlots.Count -gt 0) { throw 'MODEL_BUSY: The local model is answering; retry when it finishes.' }
         } elseif ($Key -eq 'strata') {
             $status = Invoke-RestMethod "http://127.0.0.1:$($spec.Port)/status" -TimeoutSec 3
             if ($status.busy -or $status.queued -gt 0) { throw 'MODEL_BUSY: Strata has active or queued requests.' }
@@ -101,7 +103,7 @@ try {
             $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
             $arguments = @(('"' + $strataServer + '"'), '--engine', 'strata', '--config', ('"' + $strataConfig + '"'), '--host', '127.0.0.1', '--port', '8080')
             Start-Process -FilePath $strataPython -ArgumentList $arguments -WorkingDirectory $strataRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $strataRoot "server-$stamp.out.log") -RedirectStandardError (Join-Path $strataRoot "server-$stamp.err.log") | Out-Null
-        } else {
+        } elseif ($Profile -eq 'image') {
             $envFolder = 'qwen-image'
             $scriptName = 'serve-qwen-image.py'
             $python = Join-Path $projectRoot ".local-data\venvs\$envFolder\Scripts\python.exe"
@@ -113,6 +115,8 @@ try {
             $arguments = @(('"' + $script + '"'), '--host', '127.0.0.1', '--port', "$($specs[$Profile].Port)")
             $env:CUDA_MODULE_LOADING = 'LAZY'
             Start-Process -FilePath $python -ArgumentList $arguments -WorkingDirectory $projectRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logDir "server-$stamp.out.log") -RedirectStandardError (Join-Path $logDir "server-$stamp.err.log") | Out-Null
+        } else {
+            & (Join-Path $PSScriptRoot 'start-muse.ps1') -NoWait
         }
         $launched = $true
     }

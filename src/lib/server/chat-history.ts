@@ -19,6 +19,7 @@ const imageTextPattern = /(?:qwen[- ]?image(?:[- ]?2\.1)?|图片文件\s*[:：]|
 const imageFilePattern = /\.(?:png|jpe?g|webp|gif|bmp|avif)$/i;
 
 function sessionHasImage(session: LocalChatSession): boolean {
+  if (session.workspace === "image") return true;
   return session.turns.some((turn) => {
     const attachment = turn.attachments.some((name) => imageFilePattern.test(name) || name.trim() === "图片");
     return attachment || imageAssetPattern.test(turn.assistant) || imageTextPattern.test(turn.user) || imageTextPattern.test(turn.assistant);
@@ -65,6 +66,7 @@ export async function saveChatSession(value: unknown): Promise<LocalChatSession>
     pinned: parsed.pinned ?? existing?.pinned,
     archived: parsed.archived ?? existing?.archived,
     projectId: parsed.projectId === undefined ? existing?.projectId : parsed.projectId,
+    workspace: parsed.workspace ?? existing?.workspace,
   });
   await mkdir(directory, { recursive: true });
   const target = sessionPath(session.id);

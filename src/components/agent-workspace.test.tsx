@@ -148,8 +148,54 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 async function ready() {
   await waitFor(() => expect(screen.getByRole("button", { name: "发送问题" })).toBeEnabled());
 }
+
+it.each(["chat", "work"] as const)("automatically activates an unloaded managed model in %s before a manual refresh is needed", async (experience) => {
+  const originalFetch = globalThis.fetch;
+  let activated = false;
+  const runtimeLoads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const address = String(url);
+    if (address.endsWith("/assistant/runtime")) {
+      runtimeLoads.push(JSON.parse(String(init?.body)) as string);
+      activated = true;
+      return Response.json({ data: { profile: "local-qwen3-8b", ready: true, managed: true } });
+    }
+    if (address.includes("/assistant/health") && !activated) return Response.json({ data: { configured: true, reachable: false, profileId: "local-qwen3-8b", provider: "vllm-openai-compatible", model: "local-test", connectionKind: "live", runtimeManaged: true, contextTokens: 8192, latencyMs: null }, meta: { apiVersion: "v1", requestId: "autoload", checkedAt: new Date().toISOString() } });
+    return originalFetch(url, init);
+  }));
+  render(<AgentWorkspace {...props} initialExperience={experience} />);
+  await waitFor(() => expect(runtimeLoads).toEqual(["local-qwen3-8b"]));
+  await ready();
+  expect(screen.queryByText("该模型尚未加载，点击刷新连接启动。")).not.toBeInTheDocument();
+  expect(screen.getAllByText("模型已连接").length).toBeGreaterThan(0);
+});
 async function idle() {
   await waitFor(() => expect(screen.getByRole("button", { name: "新问题" })).toBeEnabled());
+}
+
+function openAddMenu() {
+  const trigger = screen.getByRole("button", { name: "添加文件、文件夹或模式" });
+  if (trigger.getAttribute("aria-expanded") !== "true") fireEvent.click(trigger);
+  return screen.getByRole("menu", { name: "添加内容与模式" });
+}
+
+function workMembers() {
+  return within(openAddMenu()).getByRole("group", { name: "工作成员" });
+}
+
+function openMainAgentPicker() {
+  const group = workMembers();
+  const selector = within(group).getByRole("combobox", { name: "选择主 Agent" });
+  fireEvent.click(selector);
+  return { group, selector, options: screen.getByRole("listbox", { name: "选择主 Agent" }) };
+}
+
+function selectCollaborator(name: RegExp) {
+  const group = workMembers();
+  const options = within(group).getByRole("listbox", { name: "选择协作 Agent" });
+  const option = within(options).getByRole("option", { name });
+  fireEvent.click(option);
+  return option;
 }
 
 describe("Agent workspace", () => {
@@ -184,63 +230,57 @@ describe("Agent workspace", () => {
     await waitFor(() => expect(requestSignal?.aborted).toBe(true));
   });
 
-  it("shows the Work summary only for an active or saved Work conversation", async () => {
+  it("keeps Work compact and opens assistant details from the avatar without replacing the conversation", async () => {
     render(<AgentWorkspace {...props} />);
-    expect(screen.queryByRole("complementary", { name: "Work 工作概况" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("complementary", { name: "Work 助手面板" })).not.toBeInTheDocument();
     await ready();
     fireEvent.click(screen.getByRole("button", { name: "发送问题" }));
     await screen.findByTestId("agent-answer");
-    expect(screen.getByRole("complementary", { name: "Work 工作概况" })).toBeInTheDocument();
-    expect(screen.getByTestId("chat-ai-workspace")).toHaveAttribute("data-summary-layout", "floating");
-    expect(screen.getByRole("complementary", { name: "Work 工作概况" }).closest("header")).toBeInTheDocument();
+    expect(screen.queryByRole("complementary", { name: "Work 助手面板" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "打开助手面板" }));
+    expect(screen.getByRole("complementary", { name: "Work 助手面板" })).toBeInTheDocument();
+    expect(screen.getByTestId("work-hub")).toHaveAttribute("data-experience", "work");
+    expect(screen.getByRole("complementary", { name: "Work 助手面板" }).closest("header")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "新问题" }));
-    expect(screen.queryByRole("complementary", { name: "Work 工作概况" })).not.toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "Work 助手面板" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "关闭助手面板" }));
+    expect(screen.queryByRole("complementary", { name: "Work 助手面板" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "打开助手面板" }));
+    expect(screen.getByRole("complementary", { name: "Work 助手面板" })).toBeInTheDocument();
   });
 
-  it("sends single-agent Work mode without presenting collaboration controls", async () => {
+  it("lets AI choose Work collaboration and keeps the legacy execution field out of new tasks", async () => {
     render(<AgentWorkspace {...props} />);
     await ready();
-    const execution = screen.getByRole("combobox", { name: "执行方式" });
-    expect(execution).toHaveValue("auto");
-    expect(screen.queryByRole("combobox", { name: "协作方式" })).not.toBeInTheDocument();
-    fireEvent.change(execution, { target: { value: "single" } });
-    expect(execution).toHaveValue("single");
-    expect(screen.queryByRole("button", { name: "@ 添加协作 Agent" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "执行方式" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "选择主 Agent" })).not.toBeInTheDocument();
+    const group = workMembers();
+    expect(within(group).getByRole("combobox", { name: "选择主 Agent" })).toHaveTextContent("产品销售顾问");
+    expect(within(group).getByRole("listbox", { name: "选择协作 Agent" })).toHaveAttribute("aria-multiselectable", "true");
+    fireEvent.click(screen.getByRole("button", { name: "添加文件、文件夹或模式" }));
     fireEvent.click(screen.getByRole("button", { name: "发送问题" }));
     await waitFor(() => expect(historyPosts).toHaveLength(1));
-    expect(posts[0]).toMatchObject({ teamMode: "single", collaboratorAgentIds: [] });
+    expect(posts[0]).toMatchObject({ teamMode: "auto", collaboratorAgentIds: [] });
     expect(posts[0]).not.toHaveProperty("collaborationMode");
-    expect(chatSessionSchema.parse(historyPosts[0]).turns[0].teamMode).toBe("single");
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "执行方式" })).toHaveValue("single"));
-    expect(screen.queryByRole("button", { name: "@ 添加协作 Agent" })).not.toBeInTheDocument();
+    expect(chatSessionSchema.parse(historyPosts[0]).turns[0].teamMode).toBe("auto");
     expect(within(screen.getByRole("group", { name: "本轮 Agent 引用" })).getByLabelText("主 Agent：产品销售顾问")).toBeInTheDocument();
     expect(within(screen.getByRole("group", { name: "本轮 Agent 引用" })).queryByLabelText("协作 Agent：销售复盘 Agent")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
     await waitFor(() => expect(historyPosts).toHaveLength(2));
-    expect(posts[1]).toMatchObject({ teamMode: "single", collaboratorAgentIds: [] });
-    expect(chatSessionSchema.parse(historyPosts[1]).turns[0].versions?.at(-1)?.teamMode).toBe("single");
-
-    // The persisted turn/version must restore this mode even when the old
-    // browser-only compatibility map is unavailable.
-    localStorage.clear();
-    fireEvent.click(screen.getByRole("button", { name: "新问题" }));
-    fireEvent.click(screen.getByRole("button", { name: "对话记录" }));
-    const history = screen.getByRole("complementary", { name: "本机对话记录" });
-    fireEvent.click(await within(history).findByRole("button", { name: /客户问轨道灯库存.*1 轮/ }));
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "执行方式" })).toHaveValue("single"));
-    expect(screen.queryByRole("button", { name: "@ 添加协作 Agent" })).not.toBeInTheDocument();
+    expect(posts[1]).toMatchObject({ teamMode: "auto", collaboratorAgentIds: [] });
+    expect(chatSessionSchema.parse(historyPosts[1]).turns[0].versions?.at(-1)?.teamMode).toBe("auto");
   });
 
-  it("keeps an unsent Work execution mode in the composer draft", async () => {
+  it("keeps manually selected collaborators in the Work composer draft", async () => {
     render(<AgentWorkspace {...props} />);
     await ready();
-    fireEvent.change(screen.getByRole("combobox", { name: "执行方式" }), { target: { value: "single" } });
-    await waitFor(() => expect(JSON.parse(sessionStorage.getItem(composerDraftKey("work", null, null)) || "null")).toMatchObject({ teamMode: "single" }));
+    selectCollaborator(/销售复盘 Agent/);
+    await waitFor(() => expect(JSON.parse(sessionStorage.getItem(composerDraftKey("work", null, null)) || "null")).toMatchObject({ teamMode: "manual", collaboratorIds: ["sales-review"] }));
     cleanup();
     render(<AgentWorkspace {...props} />);
     await ready();
-    expect(screen.getByRole("combobox", { name: "执行方式" })).toHaveValue("single");
-    expect(screen.queryByRole("button", { name: "@ 添加协作 Agent" })).not.toBeInTheDocument();
+    const group = workMembers();
+    expect(within(group).getByRole("option", { name: /销售复盘 Agent/ })).toHaveAttribute("aria-selected", "true");
   });
 
   it("accepts a Work message while busy, queues it, and starts it after the current turn", async () => {
@@ -465,31 +505,28 @@ describe("Agent workspace", () => {
     historyPosts.push(historicalSession);
 
     render(<AgentWorkspace {...props} initialMessage="" />);
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "选择本地 Agent" })).toHaveTextContent("产品销售顾问"));
     fireEvent.click(screen.getByRole("button", { name: "对话记录" }));
     const history = screen.getByRole("complementary", { name: "本机对话记录" });
     fireEvent.click(await within(history).findByRole("button", { name: /历史文件任务.*1 轮/ }));
 
-    const summary = await screen.findByRole("complementary", { name: "Work 工作概况" });
+    fireEvent.click(screen.getByRole("button", { name: "打开助手面板" }));
+    const summary = await screen.findByRole("complementary", { name: "Work 助手面板" });
+    fireEvent.click(within(summary).getByRole("tab", { name: "Activity" }));
     await waitFor(() => expect(summary).toHaveTextContent("2 完成"));
-    expect(within(summary).getByTitle("资料研究员")).toBeInTheDocument();
-    expect(within(summary).getByTitle("结果核验员")).toBeInTheDocument();
+    expect(within(summary).getByText("资料研究员")).toBeInTheDocument();
+    expect(within(summary).getByText("结果核验员")).toBeInTheDocument();
+    fireEvent.click(within(summary).getByRole("tab", { name: /成果/ }));
     expect(summary).toHaveTextContent(filePath);
     expect(summary).toHaveTextContent("work-team-report-v2-20261012.md");
     expect(summary).not.toHaveTextContent("暂无已生成文件");
     expect(summary).not.toHaveTextContent("生成文件 · 预览");
   });
 
-  it("infers collaboration mode until explicitly selected and restores each version mode", async () => {
+  it("lets AI infer collaboration mode for manually selected collaborators", async () => {
     render(<AgentWorkspace {...props} initialMessage="请大家讨论并辩论库存方案" />);
     await ready();
-    expect(screen.getByRole("combobox", { name: "执行方式" })).toHaveValue("auto");
-    expect(screen.queryByRole("combobox", { name: "协作方式" })).not.toBeInTheDocument();
-    fireEvent.change(screen.getByRole("combobox", { name: "执行方式" }), { target: { value: "manual" } });
-    fireEvent.click(screen.getByRole("button", { name: "@ 添加协作 Agent" }));
-    fireEvent.click(within(screen.getByRole("listbox", { name: "选择协作 Agent" })).getByRole("option", { name: /销售复盘 Agent/ }));
-    const mode = screen.getByRole("combobox", { name: "协作方式" });
-    expect(mode).toHaveValue("debate");
+    selectCollaborator(/销售复盘 Agent/);
+    fireEvent.click(screen.getByRole("button", { name: "添加文件、文件夹或模式" }));
     fireEvent.click(screen.getByRole("button", { name: "发送问题" }));
     await waitFor(() => expect(historyPosts).toHaveLength(1));
     expect(posts[0]).toHaveProperty("teamMode", "manual");
@@ -498,29 +535,12 @@ describe("Agent workspace", () => {
     expect(screen.getByTestId("user-prompt")).toHaveTextContent("讨论辩论");
     expect(screen.queryByLabelText("参与协作的 Agent")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "修改提问" }));
-    const editMode = screen.getByRole("combobox", { name: "协作方式" });
-    expect(editMode).toHaveValue("debate");
     expect(screen.getByLabelText("参与协作的 Agent")).toHaveTextContent("销售复盘 Agent");
-    fireEvent.change(editMode, { target: { value: "sequential" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存并重新生成" }));
-    await waitFor(() => expect(historyPosts).toHaveLength(2));
-    expect(posts[1]).toHaveProperty("collaborationMode", "sequential");
-    expect(chatSessionSchema.parse(historyPosts[1]).turns[0].versions?.map((version) => version.collaborationMode)).toEqual(["debate", "sequential"]);
-    expect(screen.getByTestId("user-prompt")).toHaveTextContent("分步工作");
-    fireEvent.click(screen.getByRole("button", { name: "上一个分支" }));
-    const previousMode = screen.getByRole("combobox", { name: "协作方式" });
-    expect(previousMode).toHaveValue("debate");
-    expect(screen.queryByLabelText("参与协作的 Agent")).not.toBeInTheDocument();
-    fireEvent.change(previousMode, { target: { value: "parallel" } });
-    fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
-    await waitFor(() => expect(historyPosts).toHaveLength(3));
-    expect(posts[2]).toHaveProperty("collaborationMode", "debate");
-    fireEvent.click(screen.getByRole("button", { name: "修改提问" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "协作方式" }), { target: { value: "parallel" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存并重新生成" }));
-    await waitFor(() => expect(historyPosts).toHaveLength(4));
-    expect(posts[3]).toHaveProperty("collaborationMode", "parallel");
-    expect(screen.getByTestId("user-prompt")).toHaveTextContent("同时工作");
+    expect(screen.queryByRole("combobox", { name: "协作方式" })).not.toBeInTheDocument();
+    openAddMenu();
+    expect(within(workMembers()).getByRole("option", { name: /销售复盘 Agent/ })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByRole("button", { name: "关闭添加菜单" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
   });
 
   it("renders and saves actual independent Agent progress with the answer", async () => {
@@ -549,13 +569,12 @@ describe("Agent workspace", () => {
     includeInternalAgent = true;
     render(<AgentWorkspace {...props} initialExperience="work" />);
     await ready();
-    const selector = screen.getByRole("combobox", { name: "选择本地 Agent" });
+    const { selector, options } = openMainAgentPicker();
     expect(selector).toHaveTextContent("产品销售顾问");
-    fireEvent.click(selector);
-    expect(within(screen.getByRole("listbox", { name: "选择本地 Agent" })).getByRole("option", { name: /CowAgent/ })).toBeInTheDocument();
-    expect(within(screen.getByRole("listbox", { name: "选择本地 Agent" })).getByRole("option", { name: /产品销售顾问/ })).toBeInTheDocument();
-    fireEvent.pointerDown(screen.getByRole("heading", { name: "Chat-AI" }));
-    expect(screen.queryByRole("listbox", { name: "选择本地 Agent" })).not.toBeInTheDocument();
+    expect(within(options).getByRole("option", { name: /CowAgent/ })).toBeInTheDocument();
+    expect(within(options).getByRole("option", { name: /产品销售顾问/ })).toBeInTheDocument();
+    fireEvent.pointerDown(screen.getByRole("heading", { name: "Work", level: 1 }));
+    expect(screen.queryByRole("listbox", { name: "选择主 Agent" })).not.toBeInTheDocument();
   });
 
   it("saves completed Chat turns and shows them in the local history list", async () => {
@@ -635,10 +654,7 @@ describe("Agent workspace", () => {
   it("preserves editable Work teams on each version and restores them for branches and regeneration", async () => {
     render(<AgentWorkspace {...props} />);
     await ready();
-    const addMember = (name: RegExp) => {
-      fireEvent.click(screen.getByRole("button", { name: "@ 添加协作 Agent" }));
-      fireEvent.click(within(screen.getByRole("listbox", { name: "选择协作 Agent" })).getByRole("option", { name }));
-    };
+    const addMember = (name: RegExp) => { selectCollaborator(name); };
     addMember(/销售复盘 Agent/);
     addMember(/微信客服 Agent/);
     fireEvent.click(screen.getByRole("button", { name: "发送问题" }));
@@ -648,11 +664,10 @@ describe("Agent workspace", () => {
     expect(within(screen.getByRole("group", { name: "本轮 Agent 引用" })).getByLabelText("协作 Agent：销售复盘 Agent")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "修改提问" }));
-    expect(screen.getByRole("combobox", { name: "选择本地 Agent" })).toHaveTextContent("产品销售顾问");
     expect(screen.getByLabelText("参与协作的 Agent")).toHaveTextContent("微信客服 Agent");
     expect(screen.getByLabelText("参与协作的 Agent")).toHaveTextContent("销售复盘 Agent");
-    fireEvent.click(screen.getByRole("combobox", { name: "选择本地 Agent" }));
-    fireEvent.click(within(screen.getByRole("listbox", { name: "选择本地 Agent" })).getByRole("option", { name: /朋友圈运营 Agent/ }));
+    const picker = openMainAgentPicker();
+    fireEvent.click(within(picker.options).getByRole("option", { name: /朋友圈运营 Agent/ }));
     expect(screen.getByRole("textbox", { name: "修改提问内容" })).toBeInTheDocument();
     expect(within(screen.getByRole("group", { name: "本轮 Agent 引用" })).getByLabelText("主 Agent：产品销售顾问")).toBeInTheDocument();
     fireEvent.click(within(screen.getByLabelText("参与协作的 Agent")).getByRole("button", { name: /销售复盘 Agent/ }));
@@ -672,10 +687,8 @@ describe("Agent workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "上一个分支" }));
     expect(within(screen.getByRole("group", { name: "本轮 Agent 引用" })).getByLabelText("主 Agent：产品销售顾问")).toBeInTheDocument();
     expect(screen.getByTestId("answer-agent-name")).toHaveTextContent("产品销售顾问");
-    expect(screen.getByRole("combobox", { name: "选择本地 Agent" })).toHaveTextContent("产品销售顾问");
     expect(screen.queryByLabelText("参与协作的 Agent")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "下一个分支" }));
-    expect(screen.getByRole("combobox", { name: "选择本地 Agent" })).toHaveTextContent("朋友圈运营 Agent");
     expect(screen.queryByLabelText("参与协作的 Agent")).not.toBeInTheDocument();
 
     addMember(/销售复盘 Agent/);
@@ -698,13 +711,12 @@ describe("Agent workspace", () => {
     }));
     render(<AgentWorkspace {...props} />);
     await ready();
-    fireEvent.click(screen.getByRole("button", { name: "@ 添加协作 Agent" }));
-    fireEvent.click(within(screen.getByRole("listbox", { name: "选择协作 Agent" })).getByRole("option", { name: /销售复盘 Agent/ }));
+    selectCollaborator(/销售复盘 Agent/);
     fireEvent.click(screen.getByRole("button", { name: "发送问题" }));
     const references = within(screen.getByTestId("user-prompt")).getByRole("group", { name: "本轮 Agent 引用" });
     expect(within(references).getByLabelText("主 Agent：产品销售顾问")).toBeInTheDocument();
     expect(within(references).getByLabelText("协作 Agent：销售复盘 Agent").querySelector("img")).toHaveAttribute("src", "/api/v1/cowagent/agents/sales-review/avatar?v=local-v1");
-    expect(screen.getByRole("combobox", { name: "选择本地 Agent" })).toBeDisabled();
+    expect(within(workMembers()).getByRole("combobox", { name: "选择主 Agent" })).toBeDisabled();
     expect(screen.queryByLabelText("参与协作的 Agent")).not.toBeInTheDocument();
     expect(screen.getByTestId("answer-agent-name")).toHaveTextContent("产品销售顾问");
     await act(async () => { release(); });
@@ -725,7 +737,6 @@ describe("Agent workspace", () => {
       ],
     });
     render(<AgentWorkspace {...props} initialMessage="" />);
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "选择本地 Agent" })).toHaveTextContent("产品销售顾问"));
     fireEvent.click(screen.getByRole("button", { name: "对话记录" }));
     const history = screen.getByRole("complementary", { name: "本机对话记录" });
     fireEvent.click(await within(history).findByRole("button", { name: /历史队伍.*2 轮/ }));
@@ -737,7 +748,9 @@ describe("Agent workspace", () => {
     expect(within(prompts[1]).getByLabelText("主 Agent：朋友圈运营 Agent")).toBeInTheDocument();
     expect(screen.getAllByTestId("answer-agent-name").map((element) => element.textContent)).toEqual(["原主 Agent 名称", "朋友圈运营 Agent"]);
     fireEvent.click(within(prompts[0]).getByRole("button", { name: "修改提问" }));
-    expect(screen.getByRole("combobox", { name: "选择本地 Agent" })).toHaveTextContent("产品销售顾问");
+    const picker = openMainAgentPicker();
+    expect(picker.selector).toHaveTextContent("产品销售顾问");
+    fireEvent.click(screen.getByRole("button", { name: "添加文件、文件夹或模式" }));
     expect(within(prompts[0]).getByRole("group", { name: "本轮 Agent 引用" })).toHaveTextContent("已删除的资料助手");
     expect(screen.getAllByTestId("answer-agent-name").map((element) => element.textContent)).toEqual(["原主 Agent 名称", "朋友圈运营 Agent"]);
     fireEvent.click(within(prompts[0]).getByRole("button", { name: "取消" }));
@@ -877,15 +890,16 @@ describe("Agent workspace", () => {
     const menu = screen.getByRole("listbox", { name: "选择协作 Agent" });
     expect(within(menu).getByRole("option", { name: /微信客服 Agent/ })).toBeInTheDocument();
     fireEvent.click(within(menu).getByRole("option", { name: /销售复盘 Agent/ }));
-    fireEvent.click(screen.getByRole("button", { name: "@ 添加协作 Agent" }));
-    const wechatOption = within(screen.getByRole("listbox", { name: "选择协作 Agent" })).getByRole("option", { name: /微信客服 Agent/ });
+    const workGroup = workMembers();
+    const wechatOption = within(within(workGroup).getByRole("listbox", { name: "选择协作 Agent" })).getByRole("option", { name: /微信客服 Agent/ });
     expect(wechatOption.querySelector("img")?.getAttribute("src")).toContain("wechat-service/avatar");
     fireEvent.click(wechatOption);
     expect(screen.getByLabelText("参与协作的 Agent")).toHaveTextContent("销售复盘 Agent");
     expect(screen.getByLabelText("参与协作的 Agent")).toHaveTextContent("微信客服 Agent");
-    fireEvent.click(screen.getByRole("button", { name: "@ 添加协作 Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加文件、文件夹或模式" }));
+    fireEvent.change(input, { target: { value: "客户问轨道灯库存 @", selectionStart: 10 } });
     expect(screen.getByRole("listbox", { name: "选择协作 Agent" })).toBeInTheDocument();
-    fireEvent.pointerDown(screen.getByRole("heading", { name: "Chat-AI" }));
+    fireEvent.pointerDown(screen.getByRole("heading", { name: "Work", level: 1 }));
     expect(screen.queryByRole("listbox", { name: "选择协作 Agent" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "发送问题" }));
     await waitFor(() => expect(posts[0]).toMatchObject({ agentId: "sales-consultant", collaboratorAgentIds: ["wechat-service", "sales-review"] }));
@@ -895,18 +909,17 @@ describe("Agent workspace", () => {
     render(<AgentWorkspace {...props} initialExperience="chat" />);
     await ready();
     expect(screen.getByRole("heading", { name: "Chat-AI" })).toBeInTheDocument();
-    expect(screen.queryByRole("combobox", { name: "选择本地 Agent" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "选择主 Agent" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Work" }));
-    const role = await screen.findByRole("combobox", { name: "选择本地 Agent" });
-    expect(role).toHaveTextContent("产品销售顾问");
-    fireEvent.click(role);
-    expect(within(screen.getByRole("listbox", { name: "选择本地 Agent" })).getAllByRole("option")).toHaveLength(4);
-    fireEvent.click(within(screen.getByRole("listbox", { name: "选择本地 Agent" })).getByRole("option", { name: /^默认本地 Agent/ }));
-    expect(screen.getByRole("combobox", { name: "选择本地 Agent" })).toHaveTextContent("产品销售顾问");
-    fireEvent.click(role);
-    fireEvent.click(within(screen.getByRole("listbox", { name: "选择本地 Agent" })).getByRole("option", { name: /销售复盘 Agent/ }));
-    expect(screen.getByRole("combobox", { name: "选择本地 Agent" })).toHaveTextContent("销售复盘 Agent");
-    expect(screen.getByRole("combobox", { name: "选择本地 Agent" }).querySelector("img")?.getAttribute("src")).toContain("sales-review/avatar");
+    const picker = openMainAgentPicker();
+    expect(picker.selector).toHaveTextContent("产品销售顾问");
+    expect(within(picker.options).getAllByRole("option")).toHaveLength(4);
+    fireEvent.click(within(picker.options).getByRole("option", { name: /^默认本地 Agent/ }));
+    fireEvent.click(picker.selector);
+    fireEvent.click(within(screen.getByRole("listbox", { name: "选择主 Agent" })).getByRole("option", { name: /销售复盘 Agent/ }));
+    expect(picker.selector).toHaveTextContent("销售复盘 Agent");
+    expect(picker.selector.querySelector("img")?.getAttribute("src")).toContain("sales-review/avatar");
+    fireEvent.click(screen.getByRole("button", { name: "添加文件、文件夹或模式" }));
     fireEvent.click(screen.getByRole("button", { name: "发送问题" }));
     await waitFor(() => expect(posts[0]).toMatchObject({ agentId: "sales-review", modelProfileId: "local-qwen3-8b" }));
     await idle();
@@ -951,19 +964,17 @@ describe("Agent workspace", () => {
     render(<AgentWorkspace {...props} initialExperience="chat" />);
     await ready();
     fireEvent.click(screen.getByRole("button", { name: "Work" }));
-    await screen.findByRole("combobox", { name: "选择本地 Agent" });
     fireEvent.click(screen.getByRole("button", { name: "Image" }));
     await waitFor(() => expect(screen.getByTestId("image-mode-notice")).toBeInTheDocument());
     expect(screen.getByTestId("chat-ai-workspace")).toHaveAttribute("data-image-mode", "true");
-    expect(screen.queryByRole("combobox", { name: "选择本地 Agent" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "@ 添加协作 Agent" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "选择主 Agent" })).not.toBeInTheDocument();
     expect(screen.queryByText(/CowAgent 后端/)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Chat" }));
     await waitFor(() => expect(screen.queryByTestId("image-mode-notice")).not.toBeInTheDocument());
     expect(screen.getByRole("button", { name: "Chat" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("textbox", { name: "输入问题" })).toBeInTheDocument();
-    expect(screen.queryByRole("combobox", { name: "选择本地 Agent" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "选择主 Agent" })).not.toBeInTheDocument();
   });
 
   it("starts an Image route in the image composer and restores the ordinary Chat draft", async () => {
@@ -1228,10 +1239,10 @@ describe("Agent workspace", () => {
     await ready();
     fireEvent.click(screen.getByRole("button", { name: "发送问题" }));
     await waitFor(() => expect(screen.getByTestId("agent-answer")).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("combobox", { name: "选择本地 Agent" }));
-    fireEvent.click(within(screen.getByRole("listbox", { name: "选择本地 Agent" })).getByRole("option", { name: /销售复盘 Agent/ }));
+    const picker = openMainAgentPicker();
+    fireEvent.click(within(picker.options).getByRole("option", { name: /销售复盘 Agent/ }));
     expect(screen.queryByTestId("agent-answer")).not.toBeInTheDocument();
-    expect(screen.getByText("选一位 Agent，一起把工作做好。")).toBeInTheDocument();
+    expect(screen.getByText("从一件工作开始。")).toBeInTheDocument();
   });
 
   it("removes the standalone WeChat connection controls from Work", async () => {

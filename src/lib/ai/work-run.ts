@@ -11,8 +11,37 @@ import { workRunSchema, workStepSchema, type WorkRun } from "../contracts/work-r
 type RunContext = { data: WorkRun; publish: () => Promise<void> };
 const active = new AsyncLocalStorage<RunContext>();
 export function currentWorkRun(): WorkRun | undefined { return active.getStore()?.data; }
+
+/** A prefetch happened before generation; record its real return in this run. */
+export async function recordRetrievedEvidence(calls: Array<{ toolName: string; input: { query: string }; output: unknown }>): Promise<void> {
+  const context = active.getStore();
+  if (!context) return;
+  for (const call of calls) {
+    if (call.toolName !== "webSearch") continue;
+    const error = call.output && typeof call.output === "object" && !Array.isArray(call.output) && "error" in call.output;
+    const facts: NonNullable<WorkRun["receipts"][number]["facts"]> = [];
+    for (const item of Array.isArray(call.output) ? call.output.slice(0, 5) : []) {
+      if (!item || typeof item !== "object" || typeof item.url !== "string" || typeof item.title !== "string") continue;
+      try {
+        const url = new URL(item.url);
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || item.url.length > 2000) continue;
+        facts.push({ kind: "web-source", url: item.url, title: item.title.slice(0, 240), preview: typeof item.content === "string" ? item.content.slice(0, 600) : "" });
+      } catch { /* Invalid URLs are not source evidence. */ }
+    }
+    context.data.receipts.push({ id: randomUUID(), tool: "webSearch", action: "webSearch", agentId: context.data.agentId, state: error ? "failed" : "succeeded", summary: JSON.stringify({ query: call.input.query, sourceCount: facts.length, ...(error ? { error: "互联网查询失败" } : {}) }).slice(0, 2000), facts });
+  }
+  if (calls.some((call) => call.toolName === "webSearch")) await context.publish();
+}
 // Runtime-only private data must never be traced into a deployment bundle.
 const root = () => path.join(/*turbopackIgnore: true*/ process.env.LUMAFLOW_WORK_RUNS_DIR || path.join(process.cwd(), ".local-data", "work-runs"), process.env.VERCEL === "1" ? getKnowledgeOwner() : "local");
+
+export async function readSavedWorkRun(chatId: string, runId: string): Promise<WorkRun | undefined> {
+  const file = path.join(root(), z.string().uuid().parse(chatId), `${z.string().uuid().parse(runId)}.json`);
+  try {
+    const run = workRunSchema.parse(JSON.parse(await readFile(file, "utf8")));
+    return run.chatId === chatId && run.id === runId ? run : undefined;
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+}
 
 export async function previousWorkRun(chatId: string, agentId: string, projectId: string | null) {
   const directory = path.join(/*turbopackIgnore: true*/ root(), z.string().uuid().parse(chatId));
@@ -100,7 +129,7 @@ export function trackWorkTools<T extends ToolSet>(tools: T, agentId?: string): T
         const result = await execute(input, options);
         const value = result && typeof result === "object" ? result as Record<string, unknown> : {};
         const receiptValue = value.receipt && typeof value.receipt === "object" ? value.receipt as Record<string, unknown> : {};
-        const failed = [value, receiptValue].some((item) => Boolean(item.error) || item.success === false || item.timedOut === true || ["error", "failed"].includes(String(item.status)) || (typeof item.exitCode === "number" && item.exitCode !== 0));
+        const failed = [value, receiptValue].some((item) => Boolean(item.error) || item.ok === false || item.success === false || item.timedOut === true || ["error", "failed"].includes(String(item.status)) || (typeof item.exitCode === "number" && item.exitCode !== 0));
         receipt.state = failed ? "failed" : "succeeded";
         receipt.summary = JSON.stringify(result ?? null).slice(0, 2000);
         const observations = [value, receiptValue, ...(Array.isArray(value.files) ? value.files.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object")) : [])];
@@ -108,8 +137,22 @@ export function trackWorkTools<T extends ToolSet>(tools: T, agentId?: string): T
           const action = String(item.action ?? "");
           const kind = action === "read_file" ? "file-read" : ["write_file", "edit_file", "create_document"].includes(action) ? "file-write" : action === "delete_file" ? "file-delete" : ["command", "python"].includes(action) ? "command" : undefined;
           if (!kind) return [];
-          return [{ kind, ...(typeof item.path === "string" ? { path: item.path.slice(0, 2000) } : {}), ...(kind === "file-read" && typeof item.content === "string" ? { preview: item.content.slice(0, 600) } : {}), ...(typeof item.fileSha256 === "string" && /^[a-f0-9]{64}$/.test(item.fileSha256) ? { fileSha256: item.fileSha256 } : {}), ...(typeof item.exitCode === "number" ? { exitCode: item.exitCode } : {}) }];
+          return [{ kind, ...(typeof item.path === "string" ? { path: item.path.slice(0, 2000) } : {}), ...(typeof item.guestPath === "string" ? { guestPath: item.guestPath.slice(0, 2000) } : {}), ...(kind === "file-read" && typeof item.content === "string" ? { preview: item.content.slice(0, 600) } : {}), ...(typeof item.fileSha256 === "string" && /^[a-f0-9]{64}$/.test(item.fileSha256) ? { fileSha256: item.fileSha256 } : {}), ...(typeof item.exitCode === "number" ? { exitCode: item.exitCode } : {}) }];
         }).slice(0, 8) as NonNullable<WorkRun["receipts"][number]["facts"]>;
+        if (name === "virtualWindows" && !failed) {
+          const status = ["status", "start"].includes(action) && typeof value.state === "string" ? value.state : undefined;
+          const observed = value.output && typeof value.output === "object" ? value.output as Record<string, unknown> : value;
+          if (status || value.ok === true && value.action === action && ["browser_open", "browser_snapshot", "click", "type", "key", "scroll"].includes(action)) {
+            let url: string | undefined;
+            try {
+              if (typeof observed.url === "string") {
+                const parsed = new URL(observed.url);
+                if (["http:", "https:"].includes(parsed.protocol)) url = (parsed.origin + parsed.pathname).slice(0, 2000);
+              }
+            } catch { /* Untrusted URLs cannot become execution evidence. */ }
+            receipt.facts.push({ kind: "computer-action", action, state: status ?? "succeeded", ...(url ? { url } : {}), ...(action === "browser_snapshot" && typeof observed.text === "string" ? { preview: observed.text.slice(0, 600) } : {}) });
+          }
+        }
         if (name === "analyzeTable" && typeof value.rowCount === "number" && Array.isArray(value.columns) && !failed) receipt.facts.push({ kind: "analysis", preview: JSON.stringify({ rowCount: value.rowCount, columns: value.columns }).slice(0, 600) });
         await run.publish();
         return result && typeof result === "object" && !Array.isArray(result) ? { ...value, receiptId: receipt.id } : { receiptId: receipt.id, result };

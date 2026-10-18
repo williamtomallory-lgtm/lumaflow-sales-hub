@@ -17,9 +17,14 @@ export function prepareToolStep(input: {
   }
   if (input.workTask) {
     const calls = input.messages.flatMap((message) => message.role === "assistant" && Array.isArray(message.content)
-      ? message.content.filter((part) => part.type === "tool-call").map((part) => JSON.stringify([part.toolName, part.input])) : []);
+      ? message.content.filter((part) => part.type === "tool-call") : []);
     const recent = calls.slice(-3);
-    if (recent.length === 3 && recent.every((call) => call === recent[0])) return {
+    const navigates = (call: typeof calls[number]) => {
+      const action = call.input && typeof call.input === "object" ? call.input as Record<string, unknown> : {};
+      return call.toolName === "virtualWindows" && (action.action === "scroll"
+        || action.action === "key" && ["TAB", "ARROWUP", "ARROWDOWN", "ARROWLEFT", "ARROWRIGHT"].includes(String(action.key)));
+    };
+    if (recent.length === 3 && !navigates(recent[0]) && recent.every((call) => JSON.stringify([call.toolName, call.input]) === JSON.stringify([recent[0].toolName, recent[0].input]))) return {
       messages: input.messages, toolChoice: "none" as const,
       instructions: `${input.instructions}\n同一工具参数已连续执行三次，本轮停止重复操作。依据已有回执说明已完成部分和具体阻碍；不要声称未执行的部分已经成功。`,
     };

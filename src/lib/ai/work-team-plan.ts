@@ -14,18 +14,21 @@ export function planWorkTeam(input: {
   if (input.manual.length || input.teamMode === "manual") return {
     prepare: input.manual, review: [], mode: input.collaborationMode ?? "parallel",
   };
-  // Short greetings and simple factual questions do not require a committee.
-  const complex = /(?:调研|研究|比较|对比|分析|统计|报告|核验|检查|修复|优化|协作|分工|整理|制作|生成|创建|research|compare|analy[sz]e|report|verify|review|implement|create)/i.test(input.text)
-    || /(?:先[\s\S]+(?:再|然后|最后)|first[\s\S]+then)/i.test(input.text);
-  if (!complex) return empty;
+  // Execution complexity alone does not imply a research or review role.
+  // Use the current request, excluding quoted earlier conversation excerpts.
+  const currentRequest = input.text.lastIndexOf("\n\n当前请求：");
+  const task = currentRequest < 0 ? input.text : input.text.slice(currentRequest + "\n\n当前请求：".length);
+  const researchNeeded = /(?:调研|文献研究|搜集资料|收集资料|查找资料|检索资料|research|literature search)/i.test(task);
+  const reviewNeeded = /(?:独立(?:核验|检查|审查)|交叉核验|复核|并核验|independent review|cross.check|verify (?:the )?results)/i.test(task);
+  if (!researchNeeded && !reviewNeeded) return empty;
   const normalizePath = (value: string) => value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   const workspace = normalizePath(input.lead.workspace);
   const select = (id: string | undefined) => input.roster.find((agent) => agent.id === id && agent.id !== input.lead?.id
     && agent.enabled && agent.type === "local" && agent.permissions?.read === true
     && !agent.permissions.create && !agent.permissions.modify && !agent.permissions.delete && !agent.permissions.tools
     && [agent.workspace, ...(agent.allowedPaths ?? [])].some((allowed) => workspace === normalizePath(allowed) || workspace.startsWith(`${normalizePath(allowed)}/`)));
-  const researcher = select(process.env.LUMAFLOW_WORK_RESEARCH_AGENT_ID);
-  const reviewer = select(process.env.LUMAFLOW_WORK_REVIEW_AGENT_ID);
+  const researcher = researchNeeded ? select(process.env.LUMAFLOW_WORK_RESEARCH_AGENT_ID) : undefined;
+  const reviewer = reviewNeeded ? select(process.env.LUMAFLOW_WORK_REVIEW_AGENT_ID) : undefined;
   return { prepare: researcher ? [researcher] : [], review: reviewer && !input.planOnly && reviewer.id !== researcher?.id ? [reviewer] : [], mode: "sequential" };
 }
 

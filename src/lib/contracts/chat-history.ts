@@ -37,6 +37,7 @@ const turnSchema = z.object({
 export const chatSessionSchema = z.object({
   id: z.string().uuid(),
   experience: z.enum(["chat", "work"]),
+  workspace: z.literal("image").optional(),
   title: z.string().trim().min(1).max(120),
   agentId: z.string().max(100).optional(),
   projectId: z.string().uuid().nullable().optional(),

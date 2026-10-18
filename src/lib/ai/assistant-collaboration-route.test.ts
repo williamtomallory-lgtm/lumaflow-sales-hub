@@ -13,6 +13,9 @@ vi.mock("@/lib/ai/complete-answer-stream", () => ({ completeAnswerResponse: vi.f
   return new Response("ok", { headers: input.headers });
 }) }));
 vi.mock("@/lib/ai/knowledge-context", () => ({ buildKnowledgeContext: vi.fn(async () => ({ text: "", coverage: [] })) }));
+vi.mock("@/lib/server/virtual-windows", () => ({
+  getVirtualWindowsStatus: vi.fn(async () => ({ state: "restart-required", message: "Windows 沙盒已启用，需要重启这台 Windows 主机后才能启动虚拟电脑。" })),
+}));
 
 import { getCowAgentProfile, getCowAgentRoster } from "@/lib/server/cowagent-client";
 import { runLocalAgentTeam } from "./agent-team";
@@ -78,5 +81,21 @@ describe("Work collaboration route", () => {
     expect(input.workRun?.reviewerIds).toEqual(["reviewer"]);
     expect(runLocalAgentTeam).toHaveBeenCalledWith(expect.objectContaining({ collaborators: [researcher], phase: "prepare" }));
     expect(input.review).toBeTypeOf("function");
+  });
+
+  it("reports the real Windows prerequisite before preparing collaborators or running the model", async () => {
+    const req = request(); const body = await req.json();
+    body.workflowMode = "normal";
+    body.messages[0].parts[0].text = "帮我在你的电脑里面查看最近你那里的天气";
+    const { POST } = await import("../../app/api/v1/assistant/chat/route");
+    const response = await POST(new Request(req.url, { method: "POST", headers: req.headers, body: JSON.stringify(body) }));
+    expect(response.status).toBe(200);
+    const input = vi.mocked(completeAnswerResponse).mock.calls.at(-1)![0];
+    expect(input.clarification?.text).toContain("重启这台 Windows 主机");
+    expect(input.clarification?.text).toContain("当前任务尚未在虚拟电脑中执行");
+    expect(input.workRun?.pendingQuestions).toHaveLength(1);
+    expect(runLocalAgentTeam).not.toHaveBeenCalled();
+    expect(input.prepare).toBeUndefined();
+    expect(input.review).toBeUndefined();
   });
 });

@@ -2,19 +2,27 @@ import "server-only";
 import { convertToModelMessages, createUIMessageStream, createUIMessageStreamResponse, toUIMessageStream, type StreamTextTransform } from "ai";
 import { salesAgent, type SalesAgentUIMessage } from "./sales-agent";
 import { interruptedTeamAnswer, type AgentProgress } from "../contracts/agent-progress";
-import { currentWorkRun, withWorkRun, workRunContext } from "./work-run";
+import { currentWorkRun, recordRetrievedEvidence, withWorkRun, workRunContext } from "./work-run";
 import type { WorkRun } from "../contracts/work-run";
 import { assessWorkOutcome } from "./work-outcome";
 import type { AnswerEvidence } from "./answer-evidence";
+import { withCooperativeObserver } from "./cooperative-transport";
 
 type CallOptions = NonNullable<Parameters<typeof salesAgent.stream>[0]["options"]>;
 
-function publicExecutionError(error: unknown): string {
+function publicExecutionError(error: unknown, cloudModel = false): string {
   const message = error instanceof Error ? error.message : "";
+  if (error instanceof Error && error.name === "AbortError") return "本轮已取消，未继续执行或补写结果。";
+  const status = error && typeof error === "object" && "statusCode" in error ? error.statusCode : undefined;
+  if (cloudModel && (error instanceof Error && error.name === "TimeoutError" || [408, 504, 524].includes(Number(status)))) {
+    return "云端模型未及时响应，请检查 Kaggle 运行日志后重试。已有内容已保留。";
+  }
   if (/Model returned an empty final answer/.test(message)) return "模型完成了查询但没有生成答复。请重新生成；若仍无结果，请缩小查询范围。";
   if (/Tool queries ended without a final answer/.test(message)) return "本轮查询已结束，但模型未完成最终答复。请重新生成，已有查询结果已保留。";
-  if (/Strata (?:tool|emitted)/.test(message)) return "本机模型的工具调用格式无法解析，本轮已停止。请重试剩余步骤，已有实际操作会保留。";
+  if (/(?:Strata (?:tool|emitted)|Muse (?:tool|emitted|ATEM|required|returned))/.test(message)) return "本机模型的工具调用格式无法解析，本轮已停止。请重试剩余步骤，已有实际操作会保留。";
   if (/context size|context length|available context|too many tokens/i.test(message)) return "当前任务上下文超过本机模型容量。请分页读取文件、局部编辑或拆分任务，已有结果已保留。";
+  if (/^Office 文件路径必须位于当前 Work Workspace/.test(message)) return message;
+  if (/^运行 Python 数据分析需要当前本地 Agent/.test(message)) return message;
   if (/^(Chrome target page|CowAgent could not open Chrome|Browser (search|open|URL))/.test(message)) return message.slice(0, 250);
   if (/^(App|Click|Type|Move|Shortcut|WaitFor) requires /.test(message)) return message.slice(0, 250);
   return error instanceof Error && error.name === "TimeoutError"
@@ -33,10 +41,13 @@ export async function completeAnswerResponse(input: {
   leadProgress?: Pick<AgentProgress, "agentId" | "name" | "avatarUrl">;
   workRun?: Pick<WorkRun, "chatId" | "agentId" | "projectId" | "model" | "pendingQuestions" | "reviewerIds"> & { goal?: string; workspace?: string };
 }) {
+  const executionError = (error: unknown) => publicExecutionError(error, input.options.modelProfileId === "local:muse-glimmer-cloud");
   const originalPrompt = await convertToModelMessages(input.uiMessages);
   const stream = createUIMessageStream<SalesAgentUIMessage>({
-    onError: publicExecutionError,
-    execute: async ({ writer }) => {
+    onError: executionError,
+    execute: async ({ writer }) => withCooperativeObserver((progress) => {
+      writer.write({ type: "data-agent-progress", id: `${progress.agentId}:${progress.round}`, data: progress });
+    }, async () => {
       const signal = AbortSignal.any([input.abortSignal, AbortSignal.timeout(input.timeoutMs)]);
       const deadline = Date.now() + input.timeoutMs;
       let fullText = "";
@@ -59,6 +70,28 @@ export async function completeAnswerResponse(input: {
       try {
       let repairPrompt: string | undefined;
       const execute = async () => {
+      signal.throwIfAborted();
+      if (!repairPrompt) await recordRetrievedEvidence(input.evidence?.calls ?? []);
+      if (input.evidence?.readOnlyWeb) {
+        // One bounded synthesis with no schemas or additional searches. Keep
+        // source results useful even when a small local model is empty/offline.
+        let answer = "";
+        try {
+          const synthesisSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(35_000, Math.max(1, deadline - Date.now())))]);
+          const result = await salesAgent.stream({ prompt: originalPrompt, options: { ...input.options, evidenceOnly: true }, abortSignal: synthesisSignal, timeout: { totalMs: Math.min(35_000, Math.max(1, deadline - Date.now())) }, experimental_transform: input.transform });
+          for await (const part of result.textStream) answer += part;
+          if (await result.finishReason !== "stop") answer = "";
+          const sources = input.evidence.calls.flatMap((call) => call.toolName === "webSearch" && Array.isArray(call.output) ? call.output.flatMap((item) => item && typeof item.url === "string" ? [item.url as string] : []) : []);
+          if (!sources.some((url) => answer.includes(url))) answer = "";
+        } catch { /* Completed retrieval remains usable after inference fails. */ }
+        signal.throwIfAborted();
+        fullText = answer.trim() || input.evidence.fallback;
+        if (!fullText) throw new Error("Model returned an empty final answer");
+        textStarted = true;
+        writer.write({ type: "text-start", id: "answer" }); writer.write({ type: "text-delta", id: "answer", delta: fullText });
+        if (input.leadProgress) emit({ ...input.leadProgress, round: 3, state: "completed", text: fullText.slice(0, 1600) });
+        return;
+      }
       if (input.evidence?.definitive && !input.workRun) {
         textStarted = true; fullText = input.evidence.definitive;
         writer.write({ type: "text-start", id: "answer" }); writer.write({ type: "text-delta", id: "answer", delta: fullText });
@@ -88,7 +121,7 @@ export async function completeAnswerResponse(input: {
         });
         // One text part across continuations prevents an inserted newline from
         // breaking a split JS identifier, CSS declaration or HTML attribute.
-        const reader = toUIMessageStream<typeof salesAgent.tools, SalesAgentUIMessage>({ stream: result.stream, tools: salesAgent.tools, sendStart: false, sendFinish: false, sendReasoning: false, onError: publicExecutionError }).getReader();
+        const reader = toUIMessageStream<typeof salesAgent.tools, SalesAgentUIMessage>({ stream: result.stream, tools: salesAgent.tools, sendStart: false, sendFinish: false, sendReasoning: false, onError: executionError }).getReader();
         try {
           while (true) {
             const { done, value } = await reader.read();
@@ -166,18 +199,18 @@ export async function completeAnswerResponse(input: {
             }
           } catch { /* Actual source facts below survive inference failures. */ }
         }
-        for (const progress of activity.values()) if (progress.state === "running") emit({ ...progress, state: signal.aborted ? "cancelled" : "failed", text: publicExecutionError(signal.aborted ? signal.reason : error) });
-        const grounded = !input.workRun && input.evidence;
+        for (const progress of activity.values()) if (progress.state === "running") emit({ ...progress, state: signal.aborted ? "cancelled" : "failed", text: executionError(signal.aborted ? signal.reason : error) });
+        const grounded = !input.workRun && input.evidence && !signal.aborted;
         const fallback = grounded ? fullText.trim() ? "" : input.evidence!.fallback
-          : fullText.trim() ? `\n\n本轮未完成：${publicExecutionError(signal.aborted ? signal.reason : error)}`
-          : activity.size ? interruptedTeamAnswer([...activity.values()]) : publicExecutionError(signal.aborted ? signal.reason : error);
+          : fullText.trim() ? `\n\n本轮未完成：${executionError(signal.aborted ? signal.reason : error)}`
+          : activity.size ? `${executionError(signal.aborted ? signal.reason : error)}\n\n${interruptedTeamAnswer([...activity.values()])}` : executionError(signal.aborted ? signal.reason : error);
         if (!textStarted) { writer.write({ type: "text-start", id: "answer" }); textStarted = true; }
         writer.write({ type: "text-delta", id: "answer", delta: fallback });
         finishReason = grounded && (fullText.trim() || fallback) ? "stop" : "error";
       }
       if (textStarted) writer.write({ type: "text-end", id: "answer" });
       writer.write({ type: "finish", finishReason });
-    },
+    }),
   });
   return createUIMessageStreamResponse({ stream, headers: input.headers });
 }

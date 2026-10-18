@@ -3,19 +3,21 @@ import "server-only";
 import { tool } from "ai";
 import { z } from "zod";
 import nodePath from "node:path";
-import { assertGrantedWorkAccess, assertLocalWorkAccess, type WorkPermissions } from "./work-permissions";
+import { assertGrantedWorkAccess, assertLocalWorkAccess, canRunWorkPython, type WorkPermissions } from "./work-permissions";
+import { inspectWorkFile } from "../server/work-artifacts";
 import { getKnowledgeTextById } from "../knowledge/store";
 import { searchConfirmedKnowledge } from "./knowledge-retrieval";
 import { readChatSession, listChatSessions } from "../server/chat-history";
 import { searchWeb } from "../server/web-search";
 import { searchAssistantMemory, saveAssistantMemory } from "../server/assistant-memory";
 import { executeCowAgentComputer, getCowAgentProfile } from "../server/cowagent-client";
+import { createDensityMap } from "./density-map-tool";
 
 const pathSchema = z.string().trim().min(1).max(2_000);
 const basicToolNames = [
   "webSearch", "resolveLocation", "currentLocation", "getCurrentDate", "currentWeather", "searchChatHistory", "searchLocalFiles", "readKnowledgeFiles",
   "saveMemory", "recallMemory", "readLocalFiles", "listLocalFiles", "createLocalFile", "editLocalFile",
-  "runPythonAnalysis", "createOfficeFile",
+  "runPythonAnalysis", "createDensityMap", "createOfficeFile", "publishWorkFile",
   "analyzeTable",
 ] as const;
 export const basicChatToolNames = [
@@ -343,12 +345,30 @@ export function cowAgentBasicTools(agentId?: string, permissions?: WorkPermissio
         return { source: "CowAgent", receipt: await executeCowAgentComputer(id, { action: "edit_file", path, oldText, newText, replaceAll, ...(cwd ? { cwd } : {}) }) };
       },
     }),
+    createDensityMap: tool({
+      description: "将当前用户提供的经纬度行直接制作为中国市级行政底图上的真实核密度地图；自动保留重复点，计算米制高斯核，标注下级行政区、图例、指北针、比例尺，保存PDF/PNG/JSON/CSV。无需复制坐标或编写Python。regionName必须来自用户原文。原始坐标系未知时按WGS84预览并明确注明假设。",
+      inputSchema: z.object({ regionName: z.string().trim().min(2).max(60), pointCrs: z.enum(["wgs84", "gcj02"]).default("wgs84"), bandwidthKm: z.number().min(.1).max(100).default(5) }).strict(),
+      execute: async (input) => createDensityMap(agentId, permissions, input),
+    }),
     runPythonAnalysis: tool({
-      description: "通过 CowAgent 在本地 Work Workspace 运行用户明确要求的 Python 数据分析脚本，返回真实 stdout、stderr 和退出码。",
+      description: "通过 CowAgent 在本地 Work Workspace 运行 Python，完成用户要求的数据分析、绘图和计算任务，返回真实 stdout、stderr 和退出码。",
       inputSchema: z.object({ script: z.string().trim().min(1).max(40_000), cwd: pathSchema.optional(), timeoutSeconds: z.number().int().min(1).max(600).default(120) }).strict(),
       execute: async ({ script, cwd, timeoutSeconds }) => {
-        const id = await assertCowAgentAccess(agentId, permissions, "full", "运行 Python 数据分析");
+        if (!agentId) throw new Error(workToolError);
+        if (permissions && !canRunWorkPython(permissions)) throw new Error("运行 Python 数据分析需要当前本地 Agent 的读取、创建、修改和运行工具权限。");
+        const profile = await getCowAgentProfile(agentId);
+        if (profile.type !== "local" || !canRunWorkPython(profile.permissions)) throw new Error("运行 Python 数据分析需要当前本地 Agent 的读取、创建、修改和运行工具权限。");
+        const id = profile.id;
         return { source: "CowAgent + Python", receipt: await executeCowAgentComputer(id, { action: "python", script, ...(cwd ? { cwd } : {}), timeoutSeconds }) };
+      },
+    }),
+    publishWorkFile: tool({
+      description: "检查工作区内已保存的真实文件并作为可打开、下载的任务附件交付。PDF、PNG、Office、CSV 等保存后调用；返回实际文件大小和 SHA256，不接受不存在的文件。",
+      inputSchema: z.object({ path: pathSchema }).strict(),
+      execute: async ({ path }) => {
+        const id = await assertCowAgentAccess(agentId, permissions, "read", "交付任务文件");
+        const file = await inspectWorkFile(id, path);
+        return { source: "Work Workspace", receipt: { action: "read_file", path: file.path, bytes: file.size, fileSha256: file.fileSha256, filename: file.filename, contentType: file.contentType } };
       },
     }),
     createOfficeFile: tool({

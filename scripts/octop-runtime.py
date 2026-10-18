@@ -803,22 +803,236 @@ def lead_workspace() -> Path:
     return PATHS.data / "workspaces" / "work"
 
 
+def _scoped_role_workspace_ref(workspace: Path) -> str:
+    """Return the Octop agent-facing path for a managed role workspace.
+
+    A scoped local-shell backend treats ``/.octop/workspaces/<name>`` as a
+    path below its ``root_dir``.  Persisting the Windows host path here makes
+    the harness validate that path against the lead root before the first
+    tool call, so a read-only role cannot even inspect a lead artifact.  Keep
+    the role name derived from the dedicated host directory while persisting
+    the upstream scoped form.
+    """
+    role_name = workspace.expanduser().resolve().name.strip()
+    if not role_name or role_name in {".", ".."} or any(
+        char in role_name for char in ("/", "\\", ":")
+    ):
+        die(f"read-only agent workspace 名称无效: {role_name!r}。")
+    return f"/.octop/workspaces/{role_name}"
+
+
+def _scoped_role_workspace_host(workspace: Path, read_root: Path) -> Path:
+    """Return the host directory backing a scoped role workspace."""
+    # Derive this from the same validated reference used in the API config so
+    # a malformed workspace cannot escape the lead backend root.
+    role_ref = _scoped_role_workspace_ref(workspace)
+    role_name = role_ref.rsplit("/", 1)[-1]
+    return (read_root.expanduser().resolve() / ".octop" / "workspaces" / role_name).resolve()
+
+
+def _copy_missing_workspace_tree(source: Path, target: Path) -> None:
+    """Preserve an old absolute role workspace before switching to scoped I/O.
+
+    Earlier bootstrap versions persisted an absolute Windows path outside the
+    lead backend root.  The scoped form intentionally maps to a new child of
+    that root.  Copy only missing entries so existing destination data is
+    never overwritten and the old directory remains intact for rollback.
+    """
+    source_path = source.expanduser().resolve()
+    target_path = target.expanduser().resolve()
+    if source_path == target_path or not source_path.is_dir():
+        return
+    try:
+        target_path.mkdir(parents=True, exist_ok=True)
+        for item in source_path.iterdir():
+            destination = target_path / item.name
+            if destination.exists() or destination.is_symlink():
+                continue
+            if item.is_dir() and not item.is_symlink():
+                shutil.copytree(item, destination)
+            elif item.is_file():
+                shutil.copy2(item, destination)
+    except OSError as exc:
+        die(f"迁移 read-only agent 独立 workspace 失败: {exc}")
+
+
+def _workspace_matches_scoped_role(
+    actual: str,
+    workspace: Path,
+    read_root: Path,
+) -> bool:
+    """Accept the persisted scoped ref or its resolved host equivalent."""
+    expected_ref = _scoped_role_workspace_ref(workspace)
+    actual_ref = actual.strip().replace("\\", "/").rstrip("/")
+    if actual_ref.casefold() == expected_ref.casefold():
+        return True
+    expected_host = _scoped_role_workspace_host(workspace, read_root)
+    try:
+        return os.path.normcase(str(Path(actual).expanduser().resolve())) == os.path.normcase(
+            str(expected_host)
+        )
+    except OSError:
+        return False
+
+
+def _scoped_read_only_create_payload(
+    current: dict[str, Any],
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Copy a managed role into a newly created scoped agent."""
+    payload: dict[str, Any] = {
+        "name": str(current.get("name") or "").strip(),
+        "description": current.get("description"),
+        "persona_mbti": current.get("persona_mbti"),
+        "default_model": current.get("default_model") or READ_ONLY_BONSAI_MODEL_REF,
+        "system_prompt": current.get("system_prompt"),
+        "config": config,
+        "is_shared": bool(current.get("is_shared")),
+        "welcome_message": current.get("welcome_message"),
+    }
+    for key in (
+        "max_iters",
+        "max_input_length",
+        "temperature",
+        "top_p",
+        "max_tokens",
+    ):
+        if current.get(key) is not None:
+            payload[key] = current[key]
+    for key in (
+        "icon",
+        "template_name",
+        "color",
+        "icon_name",
+        "icon_url",
+    ):
+        if current.get(key) is not None:
+            payload[key] = current[key]
+    for key in ("skill_package_ids", "knowledge_base_ids", "mcp_servers"):
+        value = current.get(key)
+        if isinstance(value, list):
+            payload[key] = value
+    if not payload["name"]:
+        die("Octop read-only agent 缺少名称，无法安全迁移。")
+    return payload
+
+
+def _replace_absolute_read_only_agent(
+    base_url: str,
+    token: str,
+    current: dict[str, Any],
+    desired_config: dict[str, Any],
+    *,
+    workspace: Path,
+    read_root: Path,
+) -> str:
+    """Recreate an old absolute-path role because Octop pins it on PATCH.
+
+    Octop's public PATCH intentionally preserves an existing
+    ``workspace_dir``.  That protects user workspaces, but it also means an
+    early LumaFlow bootstrap cannot be repaired in place. The two managed
+    read-only roles get a replacement with the same profile and a scoped path.
+    Their old files and database rows stay available with a legacy name so
+    conversations and checkpoints remain recoverable. Unrelated agents are
+    never selected by this function.
+    """
+    old_id = str(current.get("agent_id") or "").strip()
+    old_name = str(current.get("name") or "").strip()
+    if not old_id or not old_name:
+        die("Octop read-only agent 缺少 agent_id 或名称，无法安全迁移。")
+    legacy_name = f"__Octop legacy {old_id}"
+    _copy_missing_workspace_tree(workspace, _scoped_role_workspace_host(workspace, read_root))
+    # Free the managed display name for the replacement.  The rename is
+    # reversible if creation fails, and does not touch the old workspace.
+    request_json(
+        base_url,
+        f"/api/agents/{old_id}",
+        method="PATCH",
+        token=token,
+        body={"name": legacy_name},
+    )
+    try:
+        created = request_json(
+            base_url,
+            "/api/agents",
+            method="POST",
+            token=token,
+            body=_scoped_read_only_create_payload(current, desired_config),
+        )
+    except Exception:
+        # Best effort restoration keeps a failed bootstrap from renaming the
+        # managed role permanently.  Preserve the original exception detail.
+        try:
+            request_json(
+                base_url,
+                f"/api/agents/{old_id}",
+                method="PATCH",
+                token=token,
+                body={"name": old_name},
+            )
+        except Exception:
+            pass
+        raise
+    if not isinstance(created, dict) or not created.get("agent_id"):
+        try:
+            request_json(
+                base_url,
+                f"/api/agents/{old_id}",
+                method="PATCH",
+                token=token,
+                body={"name": old_name},
+            )
+        except Exception:
+            pass
+        die(f"创建 scoped read-only agent {old_name!r} 失败。")
+    new_id = str(created["agent_id"])
+    new_config = created.get("config") if isinstance(created.get("config"), dict) else {}
+    if not _workspace_matches_scoped_role(
+        str(new_config.get("workspace_dir") or ""), workspace, read_root
+    ):
+        try:
+            request_json(
+                base_url,
+                f"/api/agents/{new_id}",
+                method="DELETE",
+                token=token,
+            )
+        finally:
+            try:
+                request_json(
+                    base_url,
+                    f"/api/agents/{old_id}",
+                    method="PATCH",
+                    token=token,
+                    body={"name": old_name},
+                )
+            except Exception:
+                pass
+        die(f"Octop 新建 read-only agent {old_name!r} 未保留 scoped workspace。")
+    # Keep the old row, its conversations and original workspace. A new role
+    # cannot inherit old database thread IDs by copying workspace files.
+    return new_id
+
+
 def read_only_agent_config(workspace: Path, read_root: Path) -> dict[str, Any]:
     """Build policy for a managed read-only role.
 
     The role's own ``workspace_dir`` stays separate so its SOUL/AGENTS,
     memory, sessions, and checkpoints cannot overwrite the lead role.  The
-    local-shell backend is separately rooted at the lead Work workspace so a
-    researcher or verifier can inspect the lead's output.  The tool denylist
-    blocks the upstream mutable/external tools.  Octop keeps critical tools
-    such as ``task`` and ``write_todos`` available by design; the bootstrap
-    records that boundary rather than claiming an OS-level read-only sandbox.
+    persisted value uses Octop's scoped agent-facing form; on disk it maps to
+    ``<lead>/.octop/workspaces/<role>`` while the backend root remains the
+    lead Work workspace.  This keeps the role identity independent without
+    handing the Windows absolute role path to the harness path guard.  The
+    tool denylist blocks the upstream mutable/external tools.  Octop keeps
+    critical tools such as ``task`` and ``write_todos`` available by design;
+    the bootstrap records that boundary rather than claiming an OS-level
+    read-only sandbox.
     """
     role_path = workspace.resolve()
     root_path = read_root.resolve()
     if role_path == root_path:
         die("read-only agent 的 workspace_dir 必须独立于 lead Work backend root。")
-    role_workspace = str(role_path)
+    role_workspace = _scoped_role_workspace_ref(workspace)
     root = str(root_path)
     return {
         "workspace_dir": role_workspace,
@@ -1251,7 +1465,7 @@ def enforce_read_only_agent(
     *,
     workspace: Path,
     read_root: Path,
-) -> None:
+) -> str:
     """Apply and verify the real Octop denylist for our read-only roles.
 
     The API patch replaces ``config`` as one JSON object, so merge into the
@@ -1265,6 +1479,10 @@ def enforce_read_only_agent(
     raw_config = current.get("config")
     config = dict(raw_config) if isinstance(raw_config, dict) else {}
     desired = read_only_agent_config(workspace, read_root)
+    # Keep SOUL/AGENTS, memory, sessions, and checkpoints created by the old
+    # absolute-path bootstrap.  The destination is a dedicated scoped child
+    # under the lead backend root; copy only entries absent there.
+    _copy_missing_workspace_tree(workspace, _scoped_role_workspace_host(workspace, read_root))
     existing_disabled = config.get("tools_disabled")
     disabled = {
         str(item).strip()
@@ -1287,9 +1505,9 @@ def enforce_read_only_agent(
             body={"config": config},
         )
 
-    # Verify both path dimensions after the patch.  Octop may normalize a
-    # writable host path, but it must never collapse the role workspace into
-    # the lead backend root.
+    # Verify both path dimensions after the patch.  Octop may return either
+    # the persisted scoped reference or its resolved host path, but it must
+    # never collapse the role workspace into the lead backend root.
     refreshed = request_json(base_url, f"/api/agents/{agent_id}", token=token)
     refreshed_config = refreshed.get("config") if isinstance(refreshed, dict) else {}
     if not isinstance(refreshed_config, dict):
@@ -1303,12 +1521,26 @@ def enforce_read_only_agent(
     )
     if not actual_workspace:
         die(f"Octop read-only agent {agent_id!r} 缺少独立 workspace_dir。")
-    try:
-        if Path(actual_workspace).resolve() == read_root.resolve():
-            die(f"Octop read-only agent {agent_id!r} 的 workspace_dir 误指向 lead backend root。")
-    except OSError:
-        if actual_workspace == str(read_root.resolve()):
-            die(f"Octop read-only agent {agent_id!r} 的 workspace_dir 误指向 lead backend root。")
+    if not _workspace_matches_scoped_role(actual_workspace, workspace, read_root):
+        # The pinned Octop API deliberately keeps an existing workspace_dir on
+        # user-facing PATCH.  Recreate only this managed role so its
+        # independent workspace can use the scoped form required by the
+        # backend root; unrelated agents remain untouched.
+        replacement_id = _replace_absolute_read_only_agent(
+            base_url,
+            token,
+            refreshed,
+            {**config, **desired},
+            workspace=workspace,
+            read_root=read_root,
+        )
+        return enforce_read_only_agent(
+            base_url,
+            token,
+            replacement_id,
+            workspace=workspace,
+            read_root=read_root,
+        )
     if not actual_root:
         die(f"Octop read-only agent {agent_id!r} 缺少 lead workspace backend root。")
     try:
@@ -1339,6 +1571,7 @@ def enforce_read_only_agent(
             f"Octop read-only agent {agent_id!r} 仍启用了受限工具: "
             + ", ".join(sorted(enabled_denied))
         )
+    return agent_id
 
 
 def ensure_team(
@@ -1371,6 +1604,17 @@ def ensure_team(
                 token=token,
                 body=patch,
             )
+        existing_members = existing.get("member_ids")
+        if not isinstance(existing_members, list) or set(map(str, existing_members)) != set(
+            map(str, member_ids)
+        ):
+            request_json(
+                base_url,
+                f"/api/teams/{team_id}",
+                method="PATCH",
+                token=token,
+                body={"member_ids": member_ids},
+            )
         return team_id
     same_name = next((item for item in teams if item.get("name") == team_name), None)
     if same_name is not None:
@@ -1393,6 +1637,17 @@ def ensure_team(
                 method="PATCH",
                 token=token,
                 body=patch,
+            )
+        existing_members = same_name.get("member_ids")
+        if not isinstance(existing_members, list) or set(map(str, existing_members)) != set(
+            map(str, member_ids)
+        ):
+            request_json(
+                base_url,
+                f"/api/teams/{team_id}",
+                method="PATCH",
+                token=token,
+                body={"member_ids": member_ids},
             )
         return team_id
     created = request_json(
@@ -1535,14 +1790,17 @@ def bootstrap_api(base_url: str) -> dict[str, Any]:
         ),
         config_extra=read_only_agent_config(researcher_workspace, lead),
     )
-    enforce_read_only_agent(
+    researcher = enforce_read_only_agent(
         base_url,
         token,
         researcher,
         workspace=researcher_workspace,
         read_root=lead,
     )
-    if not managed_before.get("researcher"):
+    if isinstance(state.get("agentIds"), dict):
+        state["agentIds"]["researcher"] = researcher
+        atomic_json_write(PATHS.lumaflow, state, private=True)
+    if not managed_before.get("researcher") or researcher != str(managed_before.get("researcher")):
         disable_proactive_care(base_url, token, researcher)
     agents = api_get_agents(base_url, token)
     verifier = ensure_agent(
@@ -1561,14 +1819,17 @@ def bootstrap_api(base_url: str) -> dict[str, Any]:
         ),
         config_extra=read_only_agent_config(verifier_workspace, lead),
     )
-    enforce_read_only_agent(
+    verifier = enforce_read_only_agent(
         base_url,
         token,
         verifier,
         workspace=verifier_workspace,
         read_root=lead,
     )
-    if not managed_before.get("verifier"):
+    if isinstance(state.get("agentIds"), dict):
+        state["agentIds"]["verifier"] = verifier
+        atomic_json_write(PATHS.lumaflow, state, private=True)
+    if not managed_before.get("verifier") or verifier != str(managed_before.get("verifier")):
         disable_proactive_care(base_url, token, verifier)
     team = ensure_team(
         base_url,

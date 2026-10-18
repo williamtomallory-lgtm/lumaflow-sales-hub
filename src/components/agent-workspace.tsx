@@ -36,6 +36,7 @@ import {
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { QUICK_QUESTIONS } from "@/config/ui-static";
+import { LUMA_AVATAR, LUMA_NAME, assistantAvatarUrl } from "@/config/assistant-identity";
 import { DEFAULT_AGENT_ROLE_ID, getAgentRoleOption, isAgentRoleId, type AgentRoleId } from "@/config/agent-roles";
 import { useModelCatalog } from "@/hooks/use-model-catalog";
 import { useModelHealth } from "@/hooks/use-model-health";
@@ -46,17 +47,22 @@ import { projectAgentSearch } from "@/lib/client/agent-search-result";
 import { readAgentProgress, inferCollaborationMode, interruptedTeamAnswer, type AgentProgress, type CollaborationMode } from "@/lib/contracts/agent-progress";
 import { readWorkRun, type WorkRun } from "@/lib/contracts/work-run";
 import { WorkRunProgress } from "./work-run-progress";
+import { WorkFileArtifacts } from "./work-file-artifacts";
+import { workArtifacts, workArtifactUrl } from "@/lib/contracts/work-artifact";
 import { AgentTeamActivity } from "./agent-team-activity";
 import styles from "./agent-workspace.module.css";
 import { ModelRuntimeControls } from "./model-runtime-controls";
 import { WorkDevicePanel } from "./work-device-panel";
-import { parseInferenceReceipt, persistInferenceMode, savedInferenceMode, type InferenceMode, type InferenceReceipt } from "@/config/inference-ui";
+import { INFERENCE_MODES, parseInferenceReceipt, persistInferenceMode, savedInferenceMode, type InferenceMode, type InferenceReceipt } from "@/config/inference-ui";
 import { getInferenceProfileInputBudget } from "@/lib/ai/inference-policy";
 import { extractCompleteHtml, requestsCodeArtifact } from "@/lib/ai/code-artifact";
 import { buildWorkContinuationPrompt } from "@/lib/ai/work-continuation";
 import { CodeAnswer } from "./code-answer";
 import { GeneratedFilePanel, type GeneratedFileKind } from "./generated-file-panel";
-import { WorkSummaryPanel, type WorkSummaryItem } from "./work-summary-panel";
+import type { WorkSummaryItem } from "./work-summary-panel";
+import { WorkAssistantPanel } from "./work-assistant-panel";
+import { WorkHub } from "./work-hub";
+import { WorkBrowserApprovalCard } from "./work-browser-approval";
 import { WorkSideChat } from "./work-side-chat";
 import { WorkCapabilityCenter } from "./work-capability-center";
 import { ImageStyleGallery } from "./image-style-gallery";
@@ -71,6 +77,8 @@ import { resolveImageOperationIntent, type ImageOperation, type ImageOperationIn
 
 const subscribeHost = () => () => {};
 const isPublicHost = () => typeof window !== "undefined" && !["localhost", "127.0.0.1"].includes(window.location.hostname);
+const subscribeViewport = (listener: () => void) => { window.addEventListener("resize", listener); return () => window.removeEventListener("resize", listener); };
+const isCompactViewport = () => window.innerWidth <= 900;
 
 /** Props intentionally mirror the previous SalesAssistantView entry point. */
 export type AgentWorkspaceProps = {
@@ -94,6 +102,7 @@ export type AgentWorkspaceProps = {
   projectId?: string | null;
   initialChatId?: string;
   onOpenProject?: (id: string) => void;
+  onTaskStateChange?: (busy: boolean) => void;
 };
 
 export type KnowledgeDocument = {
@@ -145,7 +154,6 @@ export function clientTimeoutForRequest(body: BodyInit | null | undefined): numb
   }
   return request.experience === "work"
     && request.workflowMode !== "plan"
-    && (request.teamMode === "auto" || request.teamMode === "manual")
     ? WORK_TEAM_CLIENT_TIMEOUT_MS
     : DEFAULT_CLIENT_TIMEOUT_MS;
 }
@@ -285,25 +293,15 @@ function workTeamReferences(team: WorkTeam, roster: CowAgentProfile[], activity:
     return {
       id,
       name: snapshot?.name || agent?.name || id,
-      avatarUrl: snapshot?.avatarUrl || (agent?.avatar === "image" ? `/api/v1/cowagent/agents/${encodeURIComponent(id)}/avatar?v=${encodeURIComponent(agent.avatarRev || "0")}` : undefined),
+      avatarUrl: snapshot?.avatarUrl || assistantAvatarUrl(agent),
       kind: id === team.agentId ? "main" : "collaborator",
     };
   });
 }
 
 function workRunFileOutputs(run: WorkRun | undefined): WorkSummaryItem[] {
-  const seen = new Set<string>();
-  return (run?.receipts ?? []).flatMap((receipt) => {
-    if (receipt.state !== "succeeded") return [];
-    return (receipt.facts ?? []).flatMap((fact) => {
-      if (fact.kind !== "file-write" || !fact.path?.trim()) return [];
-      const path = fact.path.trim();
-      const key = path.replaceAll("\\", "/").toLowerCase();
-      if (seen.has(key)) return [];
-      seen.add(key);
-      return [{ id: `work-file:${key}`, name: path }];
-    });
-  });
+  if (!run) return [];
+  return workArtifacts(run).map((file) => ({ id: `work-file:${file.path}`, name: file.name, onOpen: () => window.open(workArtifactUrl(run, file), "_blank", "noopener,noreferrer") }));
 }
 
 function normalizeWorkTeam(team: WorkTeam): WorkTeam {
@@ -607,8 +605,8 @@ function rememberWorkTeamMode(versionId: string | undefined, mode: TeamMode | un
 function AgentAvatar({ agent }: { agent: CowAgentProfile }) {
   const initials = agent.name.trim().slice(0, 2).toUpperCase() || "AI";
   return <span className={styles.agentAvatar} data-kind={agent.type}>
-    {agent.avatar === "image"
-      ? <Image src={`/api/v1/cowagent/agents/${encodeURIComponent(agent.id)}/avatar?v=${encodeURIComponent(agent.avatarRev || "0")}`} alt="" width={36} height={36} unoptimized />
+    {assistantAvatarUrl(agent)
+      ? <Image src={assistantAvatarUrl(agent)!} alt="" width={36} height={36} unoptimized />
       : initials}
   </span>;
 }
@@ -644,6 +642,7 @@ export function AgentWorkspace({
   projectId,
   initialChatId,
   onOpenProject,
+  onTaskStateChange,
 }: AgentWorkspaceProps) {
   // Image is a Chat composer variant. Keep the underlying Work draft in its
   // own category, but render the image route with the ordinary Chat controls.
@@ -662,6 +661,10 @@ export function AgentWorkspace({
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionRange, setMentionRange] = useState<{ start: number; end: number } | null>(null);
   const [agentPickerOpen, setAgentPickerOpen] = useState(false);
+  const [workSidebarPreference, setWorkSidebarOpen] = useState<boolean>();
+  const [approvalPending, setApprovalPending] = useState(false);
+  const compactViewport = useSyncExternalStore(subscribeViewport, isCompactViewport, () => false);
+  const workSidebarOpen = workSidebarPreference ?? (experience === "chat" && !compactViewport);
   const [agentRoster, setAgentRoster] = useState<CowAgentRoster>({ agents: [], defaultAgentId: "", revision: "" });
   const [agentLoading, setAgentLoading] = useState(true);
   const [agentError, setAgentError] = useState("");
@@ -920,7 +923,6 @@ export function AgentWorkspace({
     document.addEventListener("keydown", escape);
     return () => { document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", escape); };
   }, [queueMoreId]);
-  const mentionButtonRef = useRef<HTMLButtonElement>(null);
   const historyDragRef = useRef<{ y: number; height: number } | null>(null);
   const catalog = useModelCatalog();
   const { health, checking, refresh: refreshHealth } = useModelHealth(catalog.modelProfileId);
@@ -961,6 +963,10 @@ export function AgentWorkspace({
     ...collaboratorAgentIds.filter((id) => id !== workAgentId && !availableCollaborators.some((agent) => agent.id === id)).map((id) => ({ id, name: `${id}（已不可用）`, enabled: false, type: "local" as const, workspace: "", knowledgeMode: "shared" as const })),
   ];
   const mentionCandidates = availableCollaborators.filter((agent) => agent.id !== selectedWorkAgent?.id && !collaboratorAgentIds.includes(agent.id) && (mentionQuery === null || `${agent.name} ${agent.id}`.toLowerCase().includes(mentionQuery.toLowerCase()))).slice(0, 8);
+  const collaboratorChoices = [
+    ...availableCollaborators.filter((agent) => agent.id !== selectedWorkAgent?.id),
+    ...collaborators.filter((agent) => !availableCollaborators.some((candidate) => candidate.id === agent.id)),
+  ];
   const contextTokens = catalog.selectedModel?.contextTokens ?? health?.contextTokens ?? null;
   const catalogInputBudget = contextTokens && contextTokens >= 24_576
     ? mode === "ultra" ? 12_000 : mode === "medium" ? 10_000 : 8_000
@@ -1064,10 +1070,20 @@ export function AgentWorkspace({
   const chatBusy = status === "submitted" || status === "streaming";
   const imageOperationsAvailable = !publicWork;
   const composerImageIntent = resolveImageOperationIntent({ prompt: input, images: imageAttachments, enabled: imageOperationMode });
+  const imageTextModel = catalog.models.find((model) => model.model.toLowerCase() === "ternary-bonsai-2-27b" && model.installationStatus !== "not-downloaded");
   const canSubmitImageOperation = imageOperationsAvailable && Boolean(composerImageIntent);
   const busy = chatBusy || imageOperationBusy;
-  const ready = Boolean(catalog.selectedModel && !catalog.loading && !checking && health?.reachable);
-  const readyForRequest = !modelSwitching && (composerImageIntent ? canSubmitImageOperation : ready);
+  const supportedModes = catalog.selectedModel?.supportedModes;
+  const fixedMode = supportedModes?.length === 1 ? INFERENCE_MODES.find((item) => item.id === supportedModes[0])?.id : undefined;
+  useEffect(() => {
+    if (!fixedMode || mode === fixedMode || busy || modelSwitching) return;
+    const timer = window.setTimeout(() => { setMode(fixedMode); persistInferenceMode(fixedMode); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [fixedMode, mode, busy, modelSwitching]);
+  useEffect(() => { onTaskStateChange?.(busy || queuedMessages.length > 0); }, [busy, queuedMessages.length, onTaskStateChange]);
+  const managedSelectedModel = catalog.selectedModel?.runtimeManaged === true || health?.runtimeManaged === true;
+  const ready = Boolean(catalog.selectedModel && !catalog.loading && !checking && (health?.reachable || managedSelectedModel));
+  const readyForRequest = !modelSwitching && (composerImageIntent ? canSubmitImageOperation : imageOperationMode ? Boolean(imageTextModel && !catalog.loading) : ready && (!fixedMode || mode === fixedMode));
   useEffect(() => {
     const startImageConversation = () => {
       enterImageOperationMode();
@@ -1081,6 +1097,7 @@ export function AgentWorkspace({
   }, [busy, modelSwitching, imageOperationMode]);
   const result = useMemo(() => projectAgentSearch(messages), [messages]);
   const agentActivity = useMemo(() => readAgentProgress(messages.filter((message) => message.role === "assistant").flatMap((message) => message.parts)), [messages]);
+  const modelCollaboration = agentActivity.find((record) => record.agentId === "model-collaboration");
   const toolParts = useMemo(() => messages
     .filter((message) => message.role === "assistant")
     .flatMap((message) => message.parts)
@@ -1097,7 +1114,6 @@ export function AgentWorkspace({
   const liveVersion = liveBranch?.version;
   const liveSavedTurn = liveBranch?.turn;
   const showLiveTurn = Boolean(question && (busy || liveSavedTurn || !activeSession?.turns.some((turn) => turn.id === liveTurnId)));
-  const showWorkSummary = experience === "work" && (busy || showLiveTurn || pastTurns.length > 0);
   // The Image gallery belongs to the empty composer state. Once a prompt is
   // submitted, the conversation owns the stage and the composer returns to
   // the bottom edge; keeping the gallery mounted would push that composer
@@ -1117,11 +1133,10 @@ export function AgentWorkspace({
     : pendingWorkTeam
       ? workTeamReferences(pendingWorkTeam, agentRoster.agents, agentActivity)
       : submittedWorkReferences : [];
-  const liveAgentName = experience === "chat" ? "LumaFlow" : liveWorkReferences.find((agent) => agent.kind === "main")?.name || "本地 Agent";
+  const liveAgentName = experience === "chat" ? LUMA_NAME : liveWorkReferences.find((agent) => agent.kind === "main")?.name || LUMA_NAME;
   const displayedCollaborationMode = collaborationModeExplicit ? collaborationMode : inferCollaborationMode(editingTurnId ? editedPrompt : input);
   const liveCollaborationMode = !busy && liveVersion ? versionWorkTeam(liveVersion).collaborationMode : submittedCollaborationMode;
   const selectedHistoryVersion = liveVersion ?? visibleBranches.at(-1)?.version;
-  const hasTeamMembersForMode = teamMode === "manual" && (collaboratorAgentIds.length > 0 || Boolean(pendingWorkTeam?.collaboratorAgentIds?.length) || Boolean(selectedHistoryVersion?.collaboratorAgentIds?.length));
   const htmlArtifact = extractCompleteHtml(displayAnswer);
   const documentLayout = isLongformTask(displayQuestion);
   const previewTurn = previewSource ? activeSession?.turns.find((turn) => turn.id === previewSource.turnId) : null;
@@ -1130,11 +1145,6 @@ export function AgentWorkspace({
   useLayoutEffect(() => {
     const field = inputRef.current;
     if (!field) return;
-    if (!imageOperationMode) {
-      field.style.height = "";
-      field.style.overflowY = "";
-      return;
-    }
     const measure = () => {
       field.style.height = "auto";
       const computed = window.getComputedStyle(field);
@@ -1144,6 +1154,7 @@ export function AgentWorkspace({
       field.style.overflowY = input && field.scrollHeight > maxHeight ? "auto" : "hidden";
     };
     measure();
+    window.addEventListener("resize", measure);
     let measuredWidth = field.clientWidth;
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
       if (field.clientWidth === measuredWidth) return;
@@ -1151,8 +1162,11 @@ export function AgentWorkspace({
       measure();
     });
     observer?.observe(field);
-    return () => observer?.disconnect();
-  }, [imageOperationMode, input]);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [imageOperationMode, input, showLiveTurn, pastTurns.length]);
 
   function branchView(turn: LocalChatTurn) {
     return visibleBranches.find((entry) => entry.turn.id === turn.id) ?? resolveChatBranches([turn], branchSelections)[0];
@@ -1400,7 +1414,7 @@ export function AgentWorkspace({
       const target = event.target;
       if (!(target instanceof Node)) return;
       if (agentPickerOpen && !agentPickerRef.current?.contains(target)) setAgentPickerOpen(false);
-      if (mentionQuery !== null && !mentionMenuRef.current?.contains(target) && !mentionButtonRef.current?.contains(target) && !inputRef.current?.contains(target)) {
+      if (mentionQuery !== null && !mentionMenuRef.current?.contains(target) && !inputRef.current?.contains(target)) {
         setMentionQuery(null);
         setMentionRange(null);
       }
@@ -1453,6 +1467,13 @@ export function AgentWorkspace({
       setBranchSelections({});
       setLiveTurnId(null);
       setExperience(session.experience);
+      if (session.workspace === "image") {
+        imageOperationModeRef.current = true;
+        setImageOperationMode(true);
+        setImagePagePresentation(true);
+        imageSessionIdRef.current = session.id;
+        announceHistoryCategory("image");
+      }
       const latestBranch = resolveChatBranches(session.turns, {}).at(-1);
       if (latestBranch) restoreWorkTeam(latestBranch.version, session);
       setEditingTurnId(null); setEditedPrompt("");
@@ -1536,6 +1557,7 @@ export function AgentWorkspace({
     resetOutput(); clearActiveSession(); setQuestionImages([]);
     setWechatSnapshotId(null);
     setMentionQuery(null); setMentionRange(null);
+    setCollaboratorAgentIds([]);
     setTeamMode("auto"); setCollaborationMode("parallel"); setCollaborationModeExplicit(false);
     setContextOpen(false); setAddMenuOpen(false); setAgentPickerOpen(false); inputRef.current?.focus();
     setEditingTurnId(null); setEditedPrompt("");
@@ -1565,7 +1587,7 @@ export function AgentWorkspace({
     setSelectedDocumentIds((current) => nextAgent ? current.filter((id) => nextAgent.knowledgeBaseIds?.includes(id)) : []);
     const nextCollaboratorIds = collaboratorAgentIds.filter((id) => id !== value);
     setCollaboratorAgentIds(nextCollaboratorIds);
-    if (nextCollaboratorIds.length) setTeamMode("manual");
+    setTeamMode(nextCollaboratorIds.length ? "manual" : "auto");
     try { if (value) localStorage.setItem(agentPreferenceKey, value); else localStorage.removeItem(agentPreferenceKey); } catch { /* persistence is optional */ }
     if (editingTurnId) return;
     setReceipt(null);
@@ -1576,16 +1598,6 @@ export function AgentWorkspace({
     setQuestion("");
     setCancelled(false);
     setKnowledgeCoverage([]);
-  }
-
-  function changeTeamMode(value: TeamMode) {
-    if (busy || submitting.current) return;
-    setTeamMode(value);
-    if (value !== "manual") {
-      setCollaboratorAgentIds([]);
-      setMentionQuery(null);
-      setMentionRange(null);
-    }
   }
 
   function changeWorkInput(value: string, cursor: number) {
@@ -1617,6 +1629,24 @@ export function AgentWorkspace({
     if (mentionRange) setInput((current) => `${current.slice(0, mentionRange.start)}${current.slice(mentionRange.end)}`);
     setMentionQuery(null); setMentionRange(null);
     inputRef.current?.focus();
+  }
+
+  function toggleCollaborator(agentId: string) {
+    if (busy) return;
+    if (collaboratorAgentIds.includes(agentId)) {
+      removeCollaborator(agentId);
+      return;
+    }
+    addCollaborator(agentId);
+  }
+
+  function removeCollaborator(agentId: string) {
+    const nextCollaboratorIds = collaboratorAgentIds.filter((id) => id !== agentId);
+    setCollaboratorAgentIds(nextCollaboratorIds);
+    if (!nextCollaboratorIds.length) {
+      setTeamMode("auto");
+      setCollaborationModeExplicit(false);
+    }
   }
 
   function toggleImageOperationMode(enabled: boolean, returnTo?: "chat" | "work", pagePresentation = false) {
@@ -1830,7 +1860,7 @@ export function AgentWorkspace({
       && current.experience === experience
       && current.turns.length < 100;
     const session = canReuseImageSession && current ? current : {
-      id: crypto.randomUUID(), experience, title: userText.slice(0, 80) || "图片操作", agentId: team?.agentId, ...(projectId ? { projectId } : {}),
+      id: crypto.randomUUID(), experience, workspace: "image", title: userText.slice(0, 80) || "图片操作", agentId: team?.agentId, ...(projectId ? { projectId } : {}),
       createdAt: now, updatedAt: now, turns: [],
     } satisfies LocalChatSession;
     if (imageOperationModeRef.current === true) imageSessionIdRef.current = session.id;
@@ -1931,7 +1961,10 @@ export function AgentWorkspace({
       collaborationMode: pendingTurnRef.current.collaborationMode,
       teamMode: pendingTurnRef.current.teamMode,
     } : undefined;
-    const currentTeamMode: TeamMode = collaboratorAgentIds.length ? "manual" : teamMode;
+    // New Work requests are always AI-routed. Explicitly selected collaborators
+    // are the one user-controlled exception and are submitted for the backend
+    // to incorporate into its team plan.
+    const currentTeamMode: TeamMode = collaboratorAgentIds.length ? "manual" : "auto";
     const currentTeam: WorkTeam = {
       agentId: selectedWorkAgent?.id,
       collaboratorAgentIds: currentTeamMode === "manual" ? collaborators.map((agent) => agent.id) : [],
@@ -1949,10 +1982,12 @@ export function AgentWorkspace({
     const requestCustomerId = queuedItem?.customerId ?? customerId;
     const requestKnowledgeDocumentIds = queuedItem?.knowledgeDocumentIds ?? selectedDocumentIds;
     const requestWechatSnapshotId = queuedItem?.wechatSnapshotId ?? wechatSnapshotId;
-    const requestModelProfileId = queuedItem?.modelProfileId ?? catalog.modelProfileId;
-    const requestMode = queuedItem?.mode ?? mode;
     const requestImageMode = queuedItem?.imageOperationMode ?? imageOperationMode;
     const imageIntent = resolveImageOperationIntent({ prompt: cleanValue, images: sendFiles, enabled: requestImageMode });
+    const imageTextRequest = requestImageMode && !imageIntent;
+    if (imageTextRequest && !imageTextModel) { onToast?.("普通问答需要本机 Bonsai 2 27B；当前模型列表中尚未配置它。"); return; }
+    const requestModelProfileId = imageTextRequest ? imageTextModel!.id : queuedItem?.modelProfileId ?? catalog.modelProfileId;
+    const requestMode = imageTextRequest ? "light" : queuedItem?.mode ?? mode;
     if (experience === "work" && requestTeam?.agentId && !requestAgent) { onToast?.("这轮保存的主 Agent 已不可用，请调整后重试。"); if (queuedItem) restoreFailedQueuedItem(queuedItem, "排队任务的主 Agent 已不可用；消息已保留，请调整 Agent 后重新开启排队。"); return; }
     if (requestTeam?.collaboratorAgentIds?.some((id) => !availableCollaborators.some((agent) => agent.id === id))) { onToast?.("这轮有协作 Agent 已不可用，请修改提问并调整协作成员。"); if (queuedItem) restoreFailedQueuedItem(queuedItem, "排队任务的协作 Agent 已不可用；消息已保留，请调整成员后重新开启排队。"); return; }
     if (requestWorkflowMode === "goal" && !requestGoal.trim()) { onToast?.("请先填写要持续追求的目标。"); if (queuedItem) restoreFailedQueuedItem(queuedItem, "排队任务缺少持续目标；消息已保留，请补充目标后重新开启排队。"); return; }
@@ -2036,7 +2071,7 @@ export function AgentWorkspace({
       await submitImageOperation({ intent: imageIntent, value: cleanValue, files: sendFiles, modelProfileId: requestModelProfileId, keepImageModel: imageOperationModeRef.current === true && requestImageMode, team: requestTeam, queuedItem, regenerateId });
       return;
     }
-    if (submitting.current || busy || !catalog.selectedModel || catalog.loading || checking || !health?.reachable || (!cleanValue && !sendFiles.length)) return;
+    if (submitting.current || busy || modelSwitching || catalog.loading || (!imageTextRequest && (!catalog.selectedModel || checking || (!health?.reachable && !managedSelectedModel))) || (!cleanValue && !sendFiles.length)) return;
     if (prompt.length > inputBudget) {
       onToast?.(`当前模型最多接受 ${inputBudget.toLocaleString()} 字符，请缩小任务范围。`);
       if (queuedItem) restoreFailedQueuedItem(queuedItem, "排队任务超过当前模型上下文上限；消息已保留，请编辑后重新开启排队。");
@@ -2047,10 +2082,13 @@ export function AgentWorkspace({
     setImageOperationResult(null);
     const now = new Date().toISOString();
     const current = activeSessionRef.current;
-      const session = current && current.experience === experience && current.turns.length < 100 ? current : {
-      id: crypto.randomUUID(), experience, title: cleanValue.slice(0, 80) || "图片提问", agentId: requestTeam?.agentId, ...(projectId ? { projectId } : {}),
+    const canReuseSession = current && current.experience === experience && current.turns.length < 100
+      && (!requestImageMode || current.workspace === "image" || imageSessionIdRef.current === current.id);
+    const session = canReuseSession ? { ...current, ...(requestImageMode ? { workspace: "image" as const } : {}) } : {
+      id: crypto.randomUUID(), experience, ...(requestImageMode ? { workspace: "image" as const } : {}), title: cleanValue.slice(0, 80) || "图片提问", agentId: requestTeam?.agentId, ...(projectId ? { projectId } : {}),
       createdAt: now, updatedAt: now, turns: [],
     } satisfies LocalChatSession;
+    if (requestImageMode) imageSessionIdRef.current = session.id;
     activeSessionRef.current = session;
     setActiveSession(session);
     const turnId = regenerateIndex >= 0 && regenerateId ? regenerateId : crypto.randomUUID();
@@ -2098,12 +2136,13 @@ export function AgentWorkspace({
       if (queuedItem) restoreFailedQueuedItem(queuedItem, "排队任务启动失败；消息已保留，请检查模型连接后重新开启排队。");
     } finally {
       submitting.current = false;
+      if (!health?.reachable) refreshHealth();
       setQueueDrainTick((current) => current + 1);
     }
   }
 
   useEffect(() => {
-    if (experience !== "work" || busy || !queueEnabled || submitting.current || queueDrainRef.current || !queuedMessages.length) return;
+    if (experience !== "work" || busy || !ready || modelSwitching || !queueEnabled || submitting.current || queueDrainRef.current || !queuedMessages.length) return;
     const next = queuedMessages[0];
     queueDrainRef.current = true;
     setQueuedMessages((current) => current[0]?.id === next.id ? current.slice(1) : current);
@@ -2114,7 +2153,7 @@ export function AgentWorkspace({
   // submit is intentionally omitted: it is a render-local callback, while
   // queueDrainTick wakes this effect after the current stream settles.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busy, experience, queueEnabled, queuedMessages, queueDrainTick]);
+  }, [busy, ready, modelSwitching, experience, queueEnabled, queuedMessages, queueDrainTick]);
 
   function toggleQueue() {
     const next = !queueEnabled;
@@ -2209,10 +2248,13 @@ export function AgentWorkspace({
       ? {
         agentId: workAgentId,
         collaboratorAgentIds: [...collaboratorAgentIds],
-        teamMode: collaboratorAgentIds.length ? "manual" as const : teamMode,
+        teamMode: collaboratorAgentIds.length ? "manual" as const : "auto" as const,
         ...(collaboratorAgentIds.length ? { collaborationMode: displayedCollaborationMode } : {}),
       }
-      : versionWorkTeam(version, session) : undefined;
+      : (() => {
+        const historicalTeam = versionWorkTeam(version, session);
+        return { ...historicalTeam, teamMode: historicalTeam.collaboratorAgentIds?.length ? "manual" as const : "auto" as const };
+      })() : undefined;
     if (editingTurnId !== turnId) restoreWorkTeam(version, session);
     setEditingTurnId(null); setEditedPrompt("");
     void submit(nextPrompt, [], turnId, team);
@@ -2353,13 +2395,17 @@ export function AgentWorkspace({
       : imageModelStatus === "unavailable"
         ? "图片模型未安装或不可用"
         : "图片模型待调用";
+  const imageTextActive = imageOperationMode && !imageOperationBusy && (chatBusy
+    || (input.trim() ? !composerImageIntent : Boolean(displayAnswer) && !imageOperationResult && !extractImageOperationArtifacts(displayAnswer).length));
+  const imageComposerModelLabel = imageTextActive ? "Bonsai 2 27B" : "Qwen Image 2.1";
+  const imageComposerModelStatus = imageTextActive ? chatBusy ? "正在回答" : "普通问答自动使用" : imageModelStatusLabel;
   const statusText = imageOperationMode
     ? imageModelStatusLabel
     : checking
       ? "检测模型连接中"
       : health?.reachable
         ? health.connectionKind === "protocol-mock" ? "协议模拟已连接" : "模型已连接"
-        : "模型未连接";
+        : managedSelectedModel ? chatBusy ? "正在启动所选模型…" : "发送时自动加载模型" : "模型未连接";
 
   const inputLabel = experience === "chat" ? "输入问题" : role.inputLabel;
   const sideChatItem = queuedMessages.find((item) => item.id === sideChatQueueId);
@@ -2420,6 +2466,55 @@ export function AgentWorkspace({
     {historyList}
   </div>, historyPortalTarget);
 
+  const renderAssistantPanel = (onClose: () => void) => (
+    <WorkAssistantPanel
+        agentId={selectedWorkAgent?.id}
+        agentName={selectedWorkAgent?.name || LUMA_NAME}
+        avatarUrl={assistantAvatarUrl(selectedWorkAgent)}
+        permissions={selectedWorkAgent?.permissions}
+        onSaveAvatar={selectedWorkAgent ? async file => {
+          const form = new FormData(); form.append("avatar", file, file.name);
+          const response = await fetch(`/api/v1/cowagent/agents/${encodeURIComponent(selectedWorkAgent.id)}/avatar`, { method: "POST", body: form });
+          const payload = await response.json().catch(() => null);
+          if (!response.ok) throw new Error(payload?.error?.message || "头像保存失败，请重试。");
+          const updated = await fetch("/api/v1/cowagent/agents", { cache: "no-store" });
+          if (!updated.ok) throw new Error("头像已保存，但列表刷新失败，请刷新页面。");
+          const roster = (await updated.json()).data as CowAgentRoster;
+          setAgentRoster(roster);
+          window.dispatchEvent(new CustomEvent("lumaflow-agents-updated", { detail: { roster } }));
+        } : undefined}
+        onResetAvatar={selectedWorkAgent ? async () => {
+          const image = await fetch(LUMA_AVATAR);
+          if (!image.ok) throw new Error("默认头像暂时无法读取。");
+          const form = new FormData(); form.append("avatar", new File([await image.blob()], "luma-avatar.png", { type: "image/png" }));
+          const response = await fetch(`/api/v1/cowagent/agents/${encodeURIComponent(selectedWorkAgent.id)}/avatar`, { method: "POST", body: form });
+          const payload = await response.json().catch(() => null);
+          if (!response.ok) throw new Error(payload?.error?.message || "默认头像恢复失败。");
+          const updated = await fetch("/api/v1/cowagent/agents", { cache: "no-store" });
+          if (!updated.ok) throw new Error("默认头像已保存，请刷新页面。");
+          const roster = (await updated.json()).data as CowAgentRoster;
+          setAgentRoster(roster);
+          window.dispatchEvent(new CustomEvent("lumaflow-agents-updated", { detail: { roster } }));
+        } : undefined}
+        workspace={selectedWorkAgent?.workspace}
+        modelName={catalog.selectedModel?.label || selectedModelName}
+        connection={checking || modelSwitching ? "checking" : health?.reachable ? health.connectionKind === "protocol-mock" ? "mock" : "connected" : "unavailable"}
+        busy={busy}
+        needsApproval={approvalPending}
+        run={summaryWorkRun}
+        taskTitle={showLiveTurn ? displayQuestion : summaryWorkRun?.goal}
+        progress={summaryProgress}
+        outputs={summaryOutputs}
+        sources={summarySources}
+        queuedTasks={queuedMessages}
+        recentTasks={sessionSummaries.filter(item => item.experience === "work" && !item.hasImage && !item.archived && item.id !== activeSession?.id && (!projectId || item.projectId === projectId)).slice(0, 8).map(item => ({ ...item, onOpen: () => { void openSavedSession(item.id); } }))}
+        onClose={onClose}
+        onRefreshConnection={() => { void activateModel(catalog.modelProfileId); }}
+        onAddSource={() => { setAddMenuOpen(false); setContextOpen(true); if (compactViewport) setWorkSidebarOpen(false); }}
+        onCreateOutput={() => { setInput("请把当前 Work 结果整理成可下载的文件，先确认合适的文件格式。"); if (compactViewport) setWorkSidebarOpen(false); inputRef.current?.focus(); }}
+      />
+  );
+
   if (workComposerActive && publicWork) return (
     <div className={styles.root} data-testid="chat-ai-workspace">
       <header className={styles.header}>
@@ -2437,16 +2532,34 @@ export function AgentWorkspace({
   );
 
   return (
-    <div className={cx(styles.root, workComposerActive && styles.workMode, Boolean(showLiveTurn || pastTurns.length) && styles.hasConversation, imageOperationMode && styles.imageMode, showWorkSummary && styles.withSummary, Boolean(previewSource) && styles.previewOpen)} data-testid="chat-ai-workspace" data-image-mode={imageOperationMode ? "true" : "false"} data-summary-layout={showWorkSummary ? "floating" : undefined}>
+    <WorkHub enabled={!imageOperationMode}
+      experience={experience}
+      assistantOpen={workSidebarOpen}
+      onAssistantOpenChange={setWorkSidebarOpen}
+      renderAssistantPanel={renderAssistantPanel}
+      needsApproval={approvalPending}
+      history={sessionSummaries.filter(item => !projectId || item.projectId === projectId)}
+      selectedChatId={activeSession?.id}
+      busy={busy}
+      avatarUrl={assistantAvatarUrl(selectedWorkAgent)}
+      onEditAvatar={() => { setWorkSidebarOpen(true); window.setTimeout(() => window.dispatchEvent(new Event("lumaflow-edit-avatar")), 0); }}
+      onOpenChat={id => { void openSavedSession(id); }}
+      onStartTask={text => { setInput(text); window.setTimeout(() => inputRef.current?.focus(), 0); }}
+      onNewChat={newQuestion}
+      outputs={summaryOutputs}
+      run={summaryWorkRun}
+      knowledgeDocuments={knowledgeDocuments}
+      onOpenKnowledge={onOpenKnowledge}
+    >{browserActivity => <div className={cx(styles.root, workComposerActive && styles.workMode, !imageOperationMode && styles.conversationMode, Boolean(showLiveTurn || pastTurns.length) && styles.hasConversation, imageOperationMode && styles.imageMode, Boolean(previewSource) && styles.previewOpen)} data-testid="chat-ai-workspace" data-image-mode={imageOperationMode ? "true" : "false"}>
       <header className={styles.header}>
-        <h1>Chat-AI</h1>
+        <h1>{workComposerActive ? "Work" : "Chat-AI"}</h1>
         <div className={styles.tabs} role="group" aria-label="Chat-AI 工作模式">
           <button type="button" aria-pressed={activeView === "chat"} disabled={busy} onClick={() => changeExperience("chat")}>Chat</button>
           <button type="button" aria-pressed={activeView === "work"} disabled={busy} onClick={() => changeExperience("work")}>Work</button>
           <button type="button" aria-pressed={activeView === "image"} disabled={busy} onClick={() => toggleImageOperationMode(true, undefined, true)}>Image</button>
           {onOpenWechat && !activeProjectId && <button type="button" aria-pressed={false} disabled={busy || queuedMessages.length > 0} onClick={onOpenWechat}>Wechat Agent</button>}
         </div>
-        <div className={styles.headerActions}>{workComposerActive && <WorkCapabilityCenter />}{showWorkSummary && <div className={styles.summaryDock}><WorkSummaryPanel agentId={selectedWorkAgent?.id} workspace={selectedWorkAgent?.workspace} busy={busy} progress={summaryProgress} outputs={summaryOutputs} sources={summarySources} onAddSource={() => { setAddMenuOpen(false); setContextOpen(true); }} onCreateOutput={() => { setInput("请把当前 Work 结果整理成可下载的文件，先确认合适的文件格式。"); inputRef.current?.focus(); }} /></div>}{!historyPortalTarget && <button type="button" aria-label="对话记录" aria-expanded={historyOpen} onClick={() => setHistoryOpen((open) => !open)}><History size={16} /><span>对话记录</span></button>}<button type="button" className={styles.iconButton} aria-label="新问题" title="开始新对话" disabled={busy} onClick={newQuestion}><SquarePen size={19} /></button></div>
+        <div className={styles.headerActions}>{workComposerActive && <WorkCapabilityCenter />}{!historyPortalTarget && <button type="button" aria-label="对话记录" aria-expanded={historyOpen} onClick={() => setHistoryOpen((open) => !open)}><History size={16} /><span>对话记录</span></button>}<button type="button" className={styles.iconButton} aria-label="新问题" title="开始新对话" disabled={busy} onClick={newQuestion}><SquarePen size={19} /></button></div>
       </header>
 
       {sidebarHistory}
@@ -2454,6 +2567,7 @@ export function AgentWorkspace({
       {activeProjectId && <div className={styles.projectContextBar}><button type="button" disabled={busy} onClick={() => onOpenProject?.(activeProjectId)}>项目 · {project?.name || "正在读取项目"}</button><span>{project?.memoryMode === "default" ? "使用项目背景与默认记忆" : "规则、文件与记忆仅在本项目内使用"}</span></div>}
       {!historyPortalTarget && historyOpen && historyList}
 
+      <div className={styles.workspaceBody}>
       <div className={styles.stage}>
         {!showLiveTurn && !pastTurns.length && imageOperationMode && <div className={styles.imageWelcome} data-testid="image-empty-state">
           <h2>随时可以开始。</h2>
@@ -2461,23 +2575,27 @@ export function AgentWorkspace({
 
         {!showLiveTurn && !pastTurns.length && !imageOperationMode && <div className={styles.welcome}>
           <span className={styles.welcomeMark}><Sparkles size={23} /></span>
-          <h2>{workComposerActive ? (selectedWorkAgent ? "选一位 Agent，一起把工作做好。" : "直接开始工作，或选择 Agent。") : "随时可以开始。"}</h2>
-          <p>{workComposerActive ? "默认使用本地 Agent 执行任务，也可选择其他 Agent 协作。" : "选择 Chat 提问、写作和制作文件；切换 Work 可让本机 Agent 处理电脑任务。"}</p>
+          <h2>{workComposerActive ? "从一件工作开始。" : "随时可以开始。"}</h2>
+          <p>{workComposerActive ? "整理资料、处理文件，或把一个多步骤任务交给助手。" : "选择 Chat 提问、写作和制作文件；切换 Work 可让本机 Agent 处理电脑任务。"}</p>
         </div>}
 
         {(showLiveTurn || pastTurns.length > 0) && <section ref={conversationRef} className={styles.conversation} aria-label="本轮问答" data-testid="agent-output" onScroll={(event) => { const pane = event.currentTarget; followOutputRef.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 90; }}>
           {pastBranches.map(({ turn, version }) => {
             const references = experience === "work" ? workTeamReferences(versionWorkTeam(version), agentRoster.agents, version.agentActivity) : [];
-            const answerAgentName = experience === "chat" ? "LumaFlow" : references.find((agent) => agent.kind === "main")?.name || "本地 Agent";
+            const answerAgentName = experience === "chat" ? LUMA_NAME : references.find((agent) => agent.kind === "main")?.name || LUMA_NAME;
             const answerText = savedVersionAnswer(version);
             const imageArtifacts = extractImageOperationArtifacts(answerText);
             return <div key={turn.id} className={styles.savedTurn}>
               <UserPromptBubble id={turn.id} text={version.user} teamReferences={references} collaborationMode={versionWorkTeam(version).collaborationMode} attachments={version.attachments} maxLength={inputBudget} editing={editingTurnId === turn.id} editedPrompt={editedPrompt} disabled={busy} onEditedPrompt={setEditedPrompt} onCopy={() => void copyText(version.user, "提问已复制")} onEdit={() => beginEditTurn(turn.id, version.user)} onCancel={cancelEditTurn} onSave={() => regenerateTurn(turn.id, editedPrompt)} />
               <article className={styles.response}>
                 <div className={styles.answerHeading}><span className={styles.answerMark}><Sparkles size={16} /></span><strong data-testid="answer-agent-name">{answerAgentName}</strong></div>
-                <AgentTeamActivity records={version.agentActivity || []} busy={false} mode={versionWorkTeam(version).collaborationMode} />
-                <WorkRunProgress run={version.workRun} busy={false} />
+                {Boolean(version.agentActivity?.length || version.workRun) && <details className={styles.executionDetails}>
+                  <summary>查看执行记录</summary>
+                  <AgentTeamActivity records={version.agentActivity || []} busy={false} mode={versionWorkTeam(version).collaborationMode} />
+                  <WorkRunProgress run={version.workRun} busy={false} />
+                </details>}
                 <div className={styles.answer}><CodeAnswer text={imageOperationAnswerForDisplay(answerText)} /></div>
+                <WorkFileArtifacts run={version.workRun} />
                 {imageArtifacts.length > 0 && <ImageArtifactGallery images={imageArtifacts} title="历史图片结果" onEdit={editGeneratedImage} />}
                 {branchControls(turn)}
                 {generatedFileCard(turn.id, version.user, answerText, true)}
@@ -2488,8 +2606,11 @@ export function AgentWorkspace({
           {showLiveTurn && <><UserPromptBubble id={liveTurnId ?? ""} text={displayQuestion} teamReferences={liveWorkReferences} collaborationMode={liveCollaborationMode} images={questionImages} maxLength={inputBudget} editing={editingTurnId === liveTurnId && Boolean(liveTurnId)} editedPrompt={editedPrompt} disabled={busy} onEditedPrompt={setEditedPrompt} onCopy={() => void copyText(displayQuestion, "提问已复制")} onEdit={() => { if (liveTurnId) beginEditTurn(liveTurnId, displayQuestion); }} onCancel={cancelEditTurn} onSave={() => { if (liveTurnId) regenerateTurn(liveTurnId, editedPrompt); }} />
           <article className={styles.response}>
             <div className={styles.answerHeading}><span className={styles.answerMark}><Sparkles size={16} /></span><strong data-testid="answer-agent-name">{liveAgentName}</strong><span className={styles.outputStatus}>{busy ? imageOperationBusy ? <><Clock3 size={12} /> 正在处理图片</> : <><Clock3 size={12} /> {elapsed} 秒</> : cancelled ? "已停止 · 内容可能不完整" : exhausted ? "模型达到单次输出上限 · 内容可能不完整" : ""}</span></div>
-            <AgentTeamActivity records={agentActivity.length ? agentActivity : liveSavedTurn?.agentActivity || []} busy={busy} mode={liveCollaborationMode} />
-            <WorkRunProgress run={readWorkRun(messages.filter((message) => message.role === "assistant").flatMap((message) => message.parts)) ?? liveSavedTurn?.workRun} busy={busy} />
+            {Boolean(agentActivity.length || liveSavedTurn?.agentActivity?.length || summaryWorkRun) && <details className={styles.executionDetails} open={busy}>
+              <summary>{busy ? "正在执行" : "查看执行记录"}</summary>
+              <AgentTeamActivity records={agentActivity.length ? agentActivity : liveSavedTurn?.agentActivity || []} busy={busy} mode={liveCollaborationMode} />
+              <WorkRunProgress run={summaryWorkRun} busy={busy} />
+            </details>}
             {imageOperationBusy && <div className={styles.imageGeneration} data-testid="image-operation-progress">
               <p role="status">正在生成图片</p>
               <div className={styles.imageGenerationCanvas}><div className={styles.imageGenerationDots} aria-hidden="true" /><span>已用 {elapsed} 秒</span></div>
@@ -2514,6 +2635,8 @@ export function AgentWorkspace({
               </div>
             </details>}
             {displayAnswer && (documentLayout ? <div className={styles.documentPanel} data-testid="document-panel"><header><span><FileText size={15} /> 文稿草稿</span><button type="button" onClick={() => liveTurnId && openAnswerPreview({ turnId: liveTurnId, title: displayQuestion, answer: displayAnswer, kind: previewKindFor(displayQuestion, displayAnswer), images: imageOperationResult?.turnId === liveTurnId ? imageOperationResult.images : undefined })}><Eye size={14} /> 打开完整预览</button></header><div className={styles.answer} data-testid="agent-answer"><CodeAnswer text={displayAnswerForRender} complete={!busy && !cancelled && !exhausted && !error} /></div></div> : <div className={styles.answer} data-testid="agent-answer"><CodeAnswer text={displayAnswerForRender} complete={!busy && !cancelled && !exhausted && !error} /></div>)}
+            {modelCollaboration?.text && <p className={styles.muted} role="status" data-testid="model-collaboration-status">{modelCollaboration.text}</p>}
+            <WorkFileArtifacts run={summaryWorkRun} />
             {imageOperationResult && imageOperationResult.turnId === liveTurnId && <ImageOperationGallery result={imageOperationResult} onEdit={editGeneratedImage} />}
             {(!imageOperationResult || imageOperationResult.turnId !== liveTurnId) && extractImageOperationArtifacts(displayAnswer).length > 0 && <ImageArtifactGallery images={extractImageOperationArtifacts(displayAnswer)} title="图片结果" onEdit={editGeneratedImage} />}
             {imageOperationError && <div className={styles.errorBox} role="alert"><span>图片操作未完成：{imageOperationError}</span><button type="button" onClick={() => { setImageOperationError(""); void submit(question, questionImages); }} disabled={!imageOperationsAvailable || busy} aria-label="重试图片操作">重试</button></div>}
@@ -2522,7 +2645,7 @@ export function AgentWorkspace({
             {result.sources.some((source) => source === "json" || source === "json-fallback") && <p className={styles.muted}>本轮使用 JSON 演示数据，不能作为正式库存或报价依据。</p>}
             {!busy && !error && !result.text && !imageOperationResult?.images.length && <p className={styles.muted}>{cancelled ? "本次生成已停止。" : "模型没有返回文字输出；不会使用本地规则冒充回答。"}</p>}
             {exhausted && <p className={styles.errorBox} role="alert">模型未完成输出，请重试或拆分任务；不要把当前内容当作完整文件。</p>}
-            {error && <div className={styles.errorBox} role="alert"><span>模型没有完成本轮任务：{error.message === "An error occurred." ? "本地推理服务出错或超时" : error.message}</span><button type="button" onClick={() => void submit(question)} disabled={!ready || busy} aria-label="重试本轮问题">重试</button></div>}
+            {error && <div className={styles.errorBox} role="alert"><span>模型没有完成本轮任务：{error.message === "An error occurred." ? "本地推理服务出错或超时" : error.message}</span><button type="button" onClick={() => void submit(question)} disabled={!readyForRequest || busy} aria-label="重试本轮问题">重试</button></div>}
             {result.products.length > 0 && <div className={styles.productResults}>{result.products.map((record) => { const product = products.find((item) => item.id === record.id); return <div key={record.id}><button type="button" disabled={!product} onClick={() => product && onOpenProduct?.({ ...product, ...record })}><span><strong>{record.name}</strong><small>{record.sku} · {record.power}</small></span><ArrowRight size={15} /></button>{product && onAddToKit && <button type="button" className={styles.kitButton} onClick={() => onAddToKit(product.id)}><Plus size={14} /> 加入资料包</button>}</div>; })}</div>}
             {(result.evidence.length > 0 || knowledgeCoverage.length > 0) && <details className={styles.sources}>
               <summary>查看依据与本轮模型 <ChevronIcon /></summary>
@@ -2532,6 +2655,7 @@ export function AgentWorkspace({
             </details>}
             {displayAnswer && <div className={styles.outputActions}>{activeProjectId && !busy && <button type="button" onClick={() => void saveAnswerToProject(displayQuestion, displayAnswer)}>保存为项目资料</button>}<button type="button" disabled={busy} onClick={() => void copyText(displayAnswer, "回答已复制")}><Copy size={14} /> 复制</button><button type="button" onClick={() => liveTurnId && openAnswerPreview({ turnId: liveTurnId, title: displayQuestion, answer: displayAnswer, kind: previewKindFor(displayQuestion, displayAnswer), images: imageOperationResult?.turnId === liveTurnId ? imageOperationResult.images : undefined })}><Eye size={14} /> 打开完整预览</button>{htmlArtifact && !busy && !cancelled && !exhausted && !error && <button type="button" onClick={downloadHtml}><Download size={14} /> 下载 HTML</button>}<button type="button" disabled={busy || !liveTurnId || !activeSession?.turns.some((turn) => turn.id === liveTurnId)} onClick={() => liveTurnId && regenerateTurn(liveTurnId, displayQuestion)}><RefreshCw size={14} /> 重新生成</button></div>}
           </article></>}
+          {browserActivity}
         </section>}
 
         {workComposerActive && queuedMessages.length > 0 && <section className={styles.queuePanel} aria-label="排队消息">
@@ -2560,20 +2684,9 @@ export function AgentWorkspace({
         </section>}
 
         <div className={styles.composerArea}>
+          {workComposerActive && selectedWorkAgent && <WorkBrowserApprovalCard agentId={selectedWorkAgent.id} onPendingChange={setApprovalPending} />}
           <div className={styles.composer}>
-            {workComposerActive && <div className={styles.roleRow}>
-              <label className={styles.teamMode}><span>执行方式</span><select aria-label="执行方式" value={teamMode} disabled={busy} onChange={(event) => changeTeamMode(event.target.value as TeamMode)}><option value="auto">自动分工</option><option value="single">单人执行</option><option value="manual">手动协作</option></select></label>
-              <div ref={agentPickerRef} className={styles.agentPicker}>
-                <button type="button" className={styles.agentPickerButton} role="combobox" aria-label="选择本地 Agent" aria-controls="work-agent-options" aria-expanded={agentPickerOpen} aria-haspopup="listbox" disabled={busy || agentLoading} onClick={() => { setMentionQuery(null); setAgentPickerOpen((open) => !open); }}>
-                  {selectedWorkAgent ? <AgentAvatar agent={selectedWorkAgent} /> : <span className={styles.agentAvatar}><Sparkles size={17} /></span>}
-                  <span className={styles.agentIdentity}><strong>{selectedWorkAgent?.name || (agentLoading ? "正在读取本地 Agent…" : workAgentId ? "已保存的 Agent 不可用" : "默认本地 Agent")}</strong><small>本地 Agent · 主要任务</small></span><ChevronDown size={15} />
-                </button>
-                {agentPickerOpen && <div id="work-agent-options" className={styles.agentPickerMenu} role="listbox" aria-label="选择本地 Agent"><button type="button" role="option" aria-selected={!selectedWorkAgent} onClick={() => changeAgent("")}><span className={styles.agentAvatar}><Sparkles size={17} /></span><span className={styles.agentIdentity}><strong>默认本地 Agent</strong><small>使用已配置的本地工作区和权限</small></span></button>{enabledAgents.map((agent) => <button type="button" role="option" aria-selected={agent.id === selectedWorkAgent?.id} key={agent.id} onClick={() => changeAgent(agent.id)}><AgentAvatar agent={agent} /><span className={styles.agentIdentity}><strong>{agent.name}</strong><small>{agent.description || "本地 Agent"}</small></span></button>)}</div>}
-              </div>
-              {teamMode === "manual" && hasTeamMembersForMode && <label className={styles.collaborationMode}><span>协作方式</span><select aria-label="协作方式" value={displayedCollaborationMode} disabled={busy} onChange={(event) => { setCollaborationMode(event.target.value as CollaborationMode); setCollaborationModeExplicit(true); }}><option value="parallel">同时工作</option><option value="sequential">分步工作</option><option value="debate">讨论辩论</option></select></label>}
-              {teamMode !== "single" && <button ref={mentionButtonRef} type="button" disabled={busy || collaboratorAgentIds.length >= 3} aria-expanded={mentionQuery !== null} aria-controls="collaborator-options" onClick={() => { setAgentPickerOpen(false); setMentionQuery((current) => current === null ? "" : null); setMentionRange(null); }}>@ 添加协作 Agent</button>}
-            </div>}
-            {workComposerActive && collaborators.length > 0 && <div className={styles.agentChips} aria-label="参与协作的 Agent">{collaborators.map((agent) => <button type="button" key={agent.id} disabled={busy} onClick={() => setCollaboratorAgentIds((current) => current.filter((id) => id !== agent.id))}><AgentAvatar agent={agent} /><span>{agent.name}</span><X size={12} /></button>)}</div>}
+            {workComposerActive && collaborators.length > 0 && <div className={styles.agentChips} aria-label="参与协作的 Agent">{collaborators.map((agent) => <button type="button" key={agent.id} disabled={busy} onClick={() => removeCollaborator(agent.id)}><AgentAvatar agent={agent} /><span>{agent.name}</span><X size={12} /></button>)}</div>}
             {workComposerActive && mentionQuery !== null && <div ref={mentionMenuRef} id="collaborator-options" className={styles.agentMentionMenu} role="listbox" aria-label="选择协作 Agent">{mentionCandidates.length ? mentionCandidates.map((agent) => <button type="button" role="option" aria-selected="false" key={agent.id} onMouseDown={(event) => event.preventDefault()} onClick={() => addCollaborator(agent.id)}><AgentAvatar agent={agent} /><span className={styles.agentIdentity}><strong>{agent.name}</strong><small>{agent.type === "wechat" ? "微信 Agent" : "本地 Agent"}{agent.description ? ` · ${agent.description}` : ""}</small></span></button>) : <span className={styles.agentMentionEmpty}>{collaboratorAgentIds.length >= 3 ? "最多添加 3 个协作 Agent" : "没有匹配的 Agent"}</span>}</div>}
             {workComposerActive && workAgentId && agentError && <p className={styles.errorBox} role="alert">{agentError}。请在“智能体”页面确认 CowAgent 后端。</p>}
             {selectedDocuments.length > 0 && <div className={styles.selectedFiles}>{selectedDocuments.map((document) => <button type="button" key={document.id} disabled={busy} onClick={() => toggleDocument(document)} aria-label={`移除 ${document.title}`}><Paperclip size={12} /><span>{document.title}</span><X size={12} /></button>)}</div>}
@@ -2588,10 +2701,10 @@ export function AgentWorkspace({
               <input ref={folderInputRef} type="file" multiple hidden onChange={(event) => { void addLocalFiles(event.target.files, true); event.currentTarget.value = ""; }} />
               <button ref={addMenuButtonRef} type="button" className={styles.iconButton} aria-label="添加文件、文件夹或模式" aria-expanded={addMenuOpen} aria-haspopup="menu" disabled={busy} title="添加文件、文件夹或选择模式" onClick={() => setAddMenuOpen((open) => !open)}><Plus size={21} /></button>
               {imageOperationMode && <span className={styles.imageModeNotice} data-testid="image-mode-notice" role="status"><ImagePlus size={13} aria-hidden="true" /><span>{imagePagePresentation ? "创建图像" : "生图功能启动"}</span><button type="button" aria-label="退出生图模式" title={imageOperationBusy ? "取消图片处理并退出生图模式" : "退出生图模式"} onClick={cancelImageOperationMode}><X size={13} aria-hidden="true" /></button></span>}
-              <div className={styles.modelTools}>{imageOperationMode ? <div className={styles.imageModelControl} data-testid="image-model-control" aria-label={`图片模型 Qwen Image 2.1 · ${imageModelStatusLabel}`} title={imageModelStatusLabel}><ImagePlus size={15} aria-hidden="true" /><span>Qwen Image 2.1</span><small>{imageModelStatusLabel}</small></div> : <ModelRuntimeControls compact models={catalog.models} modelProfileId={catalog.modelProfileId} mode={mode} disabled={busy || modelSwitching || catalog.loading} onModelChange={changeModel} onModeChange={changeMode} />}</div>
+              <div className={styles.modelTools}>{imageOperationMode ? <div className={styles.imageModelControl} data-testid="image-model-control" aria-label={`${imageComposerModelLabel} · ${imageComposerModelStatus}`} title={imageComposerModelStatus}>{imageTextActive ? <Sparkles size={15} aria-hidden="true" /> : <ImagePlus size={15} aria-hidden="true" />}<span>{imageComposerModelLabel}</span><small>{imageComposerModelStatus}</small></div> : <ModelRuntimeControls compact models={catalog.models} modelProfileId={catalog.modelProfileId} mode={mode} disabled={busy || modelSwitching || catalog.loading} onModelChange={changeModel} onModeChange={changeMode} />}</div>
               {workComposerActive && !queueEnabled && <button type="button" className={styles.queueGuideButton} onClick={toggleQueue}>开启排队</button>}
               {busy && workComposerActive && queueEnabled && <button type="button" className={cx(styles.sendButton, styles.queueSendButton)} aria-label="加入排队" title="加入排队" disabled={!input.trim() && !imageAttachments.length || input.trim().length > inputBudget} onClick={() => void submit()}><ArrowUp size={18} /></button>}
-              {busy ? <button type="button" className={styles.sendButton} aria-label="停止生成" onClick={stopCurrentTask}><X size={18} /></button> : <button type="button" className={styles.sendButton} aria-label="发送问题" title={canSubmitImageOperation ? "交给本机图片模型" : `交给 ${role.name}`} disabled={!readyForRequest || (!input.trim() && !imageAttachments.length) || input.trim().length > inputBudget} onClick={() => void submit()}><ArrowUp size={20} /></button>}
+              {busy ? <button type="button" className={styles.sendButton} aria-label="停止生成" onClick={stopCurrentTask}><X size={18} /></button> : <button type="button" className={styles.sendButton} aria-label="发送问题" title={canSubmitImageOperation ? "交给本机图片模型" : imageOperationMode ? "交给 Bonsai 2 27B" : `交给 ${role.name}`} disabled={!readyForRequest || (!input.trim() && !imageAttachments.length) || input.trim().length > inputBudget} onClick={() => void submit()}><ArrowUp size={20} /></button>}
             </div>
             {addMenuOpen && <div ref={addMenuRef} className={styles.addMenu} style={addMenuPosition} role="menu" aria-label="添加内容与模式">
               <header className={styles.addMenuHeader}>
@@ -2599,6 +2712,29 @@ export function AgentWorkspace({
                 <button type="button" aria-label="关闭添加菜单" onClick={() => setAddMenuOpen(false)}><X size={16} /></button>
               </header>
               <div className={styles.addMenuGroups}>
+                {workComposerActive && <div className={styles.addMenuGroup} role="group" aria-label="工作成员">
+                  <h3>工作成员</h3>
+                  <div className={styles.agentMemberSection}>
+                    <div className={styles.agentMemberHeading}>
+                      <strong>主 Agent</strong>
+                      <small>负责统筹本轮 Work 任务</small>
+                    </div>
+                    <div ref={agentPickerRef} className={styles.agentPicker}>
+                      <button type="button" className={styles.agentPickerButton} role="combobox" aria-label="选择主 Agent" aria-controls="work-agent-options" aria-expanded={agentPickerOpen} aria-haspopup="listbox" disabled={busy || agentLoading} onClick={() => { setMentionQuery(null); setAgentPickerOpen((open) => !open); }}>
+                        {selectedWorkAgent ? <AgentAvatar agent={selectedWorkAgent} /> : <span className={styles.agentAvatar}><Sparkles size={17} /></span>}
+                        <span className={styles.agentIdentity}><strong>{selectedWorkAgent?.name || (agentLoading ? "正在读取本地 Agent…" : workAgentId ? "已保存的 Agent 不可用" : "默认本地 Agent")}</strong><small>单选 · 本地 Agent</small></span><ChevronDown size={15} />
+                      </button>
+                      {agentPickerOpen && <div id="work-agent-options" className={styles.agentPickerMenu} role="listbox" aria-label="选择主 Agent"><button type="button" role="option" aria-selected={!selectedWorkAgent} onClick={() => changeAgent("")}><span className={styles.agentAvatar}><Sparkles size={17} /></span><span className={styles.agentIdentity}><strong>默认本地 Agent</strong><small>使用已配置的本地工作区和权限</small></span></button>{enabledAgents.map((agent) => <button type="button" role="option" aria-selected={agent.id === selectedWorkAgent?.id} key={agent.id} onClick={() => changeAgent(agent.id)}><AgentAvatar agent={agent} /><span className={styles.agentIdentity}><strong>{agent.name}</strong><small>{agent.description || "本地 Agent"}</small></span></button>)}</div>}
+                    </div>
+                    <div className={styles.agentMemberHeading}>
+                      <strong>协作 Agent</strong>
+                      <small>可多选；输入 @ 也能快速添加</small>
+                    </div>
+                    <div className={styles.agentMemberOptions} role="listbox" aria-label="选择协作 Agent" aria-multiselectable="true">
+                      {collaboratorChoices.length ? collaboratorChoices.map((agent) => <button type="button" role="option" aria-selected={collaboratorAgentIds.includes(agent.id)} className={styles.agentMemberOption} key={agent.id} disabled={busy || agent.enabled === false} onClick={() => toggleCollaborator(agent.id)}><AgentAvatar agent={agent} /><span className={styles.agentIdentity}><strong>{agent.name}</strong><small>{agent.type === "wechat" ? "微信 Agent" : "本地 Agent"}{agent.description ? ` · ${agent.description}` : ""}</small></span>{collaboratorAgentIds.includes(agent.id) && <span className={styles.agentMemberCheck} aria-hidden="true">已选</span>}</button>) : <span className={styles.agentMentionEmpty}>暂时没有可用的协作 Agent</span>}
+                    </div>
+                  </div>
+                </div>}
                 <div className={styles.addMenuGroup} role="group" aria-label="添加内容">
                   <h3>添加内容</h3>
                   <div className={styles.addMenuRows}>
@@ -2635,12 +2771,13 @@ export function AgentWorkspace({
               <button type="button" role="tab" aria-selected={imageGalleryTab === "hot"} onClick={() => setImageGalleryTab("hot")}>热门</button>
               <button type="button" role="tab" aria-selected={imageGalleryTab === "templates"} onClick={() => setImageGalleryTab("templates")}>Templates</button>
             </div>
-            <p className={styles.imageGalleryHint}>{imageGalleryTab === "hot" ? "选择风格，填入图片提示词" : "从模板快速开始，点击图片即可填入提示词"}</p>
+            <p className={styles.imageGalleryHint}>{imageGalleryTab === "hot" ? "选择风格，填入图片提示词" : "从模板快速开始，点击图片即可填入提示词"}；普通文字问题由 Bonsai 2 27B 回答</p>
             <ImageStyleGallery category={imageGalleryTab} showHeading={false} onUpload={openImageUpload} onSelect={selectImageStylePrompt} disabled={busy || modelSwitching} />
           </div>}
           {input.length > inputBudget && <p className={styles.errorBox} role="alert">内容超过当前档位 {inputBudget.toLocaleString()} 字符，请缩小任务范围或选择 Instant；不会静默截断你的输入。</p>}
           {catalog.error && <p className={styles.errorBox} role="alert">{catalog.error}</p>}
-          {!imageOperationMode && !modelSwitching && !checking && !catalog.loading && !health?.reachable && !canSubmitImageOperation && <p className={styles.errorBox} role="alert">{catalog.selectedModel?.runtimeManaged ? "该模型尚未加载，点击刷新连接启动。" : catalog.modelProfileId === "local-qwen3-8b" ? "本地 Qwen3 8B 尚未连接，请双击 Start-LumaFlow.cmd 启动后刷新。" : catalog.modelProfileId === "local-qwen3-14b" ? "所选模型尚未连接。14B 安装命令：npm run local:setup -- --model=14b；也可以切回已安装的 8B。" : "模型服务尚未配置或无法连接。在线网站需要服务器可访问的远程推理地址和凭据；Vercel 无法连接你的 127.0.0.1 本机服务。"}</p>}
+          {imageTextActive && !imageTextModel && !catalog.loading && <p className={styles.errorBox} role="alert">普通问答需要本机 Bonsai 2 27B；当前模型列表中尚未配置它。</p>}
+          {!imageOperationMode && !modelSwitching && !checking && !catalog.loading && !health?.reachable && !canSubmitImageOperation && <p className={styles.errorBox} role={managedSelectedModel ? "status" : "alert"}>{managedSelectedModel ? "所选模型支持 Chat 和 Work，将在发送时自动加载；首次启动需要稍候。" : catalog.modelProfileId === "local-qwen3-8b" ? "本地 Qwen3 8B 尚未连接，请双击 Start-LumaFlow.cmd 启动后刷新。" : catalog.modelProfileId === "local-qwen3-14b" ? "所选模型尚未连接。14B 安装命令：npm run local:setup -- --model=14b；也可以切回已安装的 8B。" : "模型服务尚未配置或无法连接。在线网站需要服务器可访问的远程推理地址和凭据；Vercel 无法连接你的 127.0.0.1 本机服务。"}</p>}
 
           {contextOpen && <section ref={contextPanelRef} className={styles.contextPanel} data-testid="knowledge-picker" aria-label="参考资料与客户">
             <div className={styles.panelHeading}><h3>本轮参考资料</h3><span>{effectiveSelectedDocumentIds.length} / {Math.min(50, availableKnowledgeDocuments.filter((document) => document.selectable).length)}</span>{onOpenKnowledge && <button type="button" onClick={onOpenKnowledge}><Upload size={14} /> 去知识库上传</button>}</div>
@@ -2660,11 +2797,15 @@ export function AgentWorkspace({
         </div>
       </div>
 
+
+      </div>
+
       {sideChatItem && <WorkSideChat key={sideChatItem.id} task={sideChatItem.text} modelProfileId={sideChatItem.modelProfileId} mode={sideChatItem.mode} onClose={() => setSideChatQueueId(null)} onApplyToQueue={applySideChatToQueue} />}
 
       {previewSource && <GeneratedFilePanel key={previewSource.requestId ?? previewSource.turnId} title={previewSource.title} content={previewContent} kind={previewSource.kind} preferredFormat={requestedFileFormat(previewSource.title) ?? undefined} autoDownloadPdf={previewSource.autoDownloadPdf} busy={busy && previewSource.turnId === liveTurnId} onClose={() => setPreviewSource(null)} />}
       {imagePreviewSource && <ImageOperationPreview source={imagePreviewSource} onClose={() => setImagePreviewSource(null)} />}
-    </div>
+    </div>}
+    </WorkHub>
   );
 }
 
@@ -2709,7 +2850,7 @@ function UserPromptBubble({ id, text, attachments = [], images = [], teamReferen
   id: string; text: string; attachments?: string[]; images?: FileUIPart[]; teamReferences?: PromptAgentReference[]; collaborationMode?: CollaborationMode; maxLength?: number; editing: boolean; editedPrompt: string; disabled: boolean;
   onEditedPrompt: (value: string) => void; onCopy: () => void; onEdit: () => void; onCancel: () => void; onSave: () => void;
 }) {
-  return <div className={cx(styles.questionBubble, editing && styles.editingQuestion)} data-testid="user-prompt">
+  return <div className={cx(styles.questionBubble, editing && styles.editingQuestion)} data-testid="user-prompt" data-collaborators={teamReferences.length > 1 ? "true" : undefined}>
     <span>你</span>
     {teamReferences.length > 0 && <div className={styles.promptAgents} role="group" aria-label="本轮 Agent 引用">{teamReferences.map((agent) => <span className={styles.promptAgentReference} key={agent.id} aria-label={`${agent.kind === "main" ? "主 Agent" : "协作 Agent"}：${agent.name}`} title={`${agent.id} · ${agent.kind === "main" ? "主 Agent" : "协作 Agent"}`}>
       <span className={styles.promptAgentAvatar} aria-hidden="true">{agent.avatarUrl ? <Image src={agent.avatarUrl} alt="" width={22} height={22} unoptimized /> : agent.name.trim().slice(0, 2).toUpperCase()}</span><strong>{agent.name}</strong><small>{agent.kind === "main" ? "主 Agent" : "协作"}</small>

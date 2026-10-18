@@ -5,6 +5,7 @@ import { authorizeWorkEngineGateway } from "../server/work-engine";
 import { assertModelConfigured, getModelOptions } from "./model-config";
 import { leaseLocalModel, releaseRuntimeWhenResponseEnds } from "./local-model-runtime";
 import { strataToolFetch } from "./strata-tool-transport";
+import { bonsaiToolFetch } from "./bonsai-tool-transport";
 
 const completionSchema = z.object({
   model: z.string().min(1).max(100), messages: z.array(z.record(z.string(), z.unknown())).min(1).max(300),
@@ -98,7 +99,7 @@ export async function handleWorkEngineCompletion(request: Request) {
     }
     const payload = { ...body, ...(offeredTools?.length ? { tools: offeredTools } : { tools: undefined, tool_choice: undefined }), model: config.model, stream: true, max_tokens: maximum, temperature: body.temperature ?? 0, ...(option.id === "local:strata-coder" ? { reasoning: "none", chat_template_kwargs: { enable_thinking: false } } : {}) };
     delete (payload as Record<string, unknown>).max_completion_tokens;
-    const transport = option.id === "local:strata-coder" ? strataToolFetch : fetch;
+    const transport = option.id === "local:strata-coder" ? strataToolFetch : config.model === "ternary-bonsai-2-27b" ? bonsaiToolFetch : fetch;
     const response = await transport(`${config.baseURL?.replace(/\/$/, "")}/chat/completions`, {
       method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${config.apiKey || "local"}` },
       body: JSON.stringify(payload), signal: AbortSignal.any([request.signal, AbortSignal.timeout(600_000)]),

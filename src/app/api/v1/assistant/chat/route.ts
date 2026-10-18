@@ -2,7 +2,7 @@ import { completeAnswerResponse } from "@/lib/ai/complete-answer-stream";
 import { leaseLocalModel, releaseRuntimeWhenResponseEnds } from "@/lib/ai/local-model-runtime";
 import { authorizeWechatModel } from "@/lib/server/wechat-desktop";
 import { assistantRequestSchema } from "@/lib/contracts/api";
-import { assertModelConfigured, configuredSupportedModes, getAssistantTimeoutMs, getModelConfig, getModelHealth } from "@/lib/ai/model-config";
+import { assertModelConfigured, configuredSupportedModes, getAssistantTimeoutMs, getDeclaredModelSupportedModes, getModelConfig, getModelHealth } from "@/lib/ai/model-config";
 import { chooseAutoInferenceMode } from "@/lib/ai/auto-inference";
 import { ApiHttpError, apiError, authorizeAssistantRequest, authorizeKnowledgeSession, enforceRateLimit, readValidatedJson, requestId } from "@/lib/server/api-security";
 import { getDataSnapshot } from "@/lib/server/data-repository";
@@ -22,8 +22,11 @@ import { chooseWorkDomain } from "@/lib/ai/work-routing";
 import { flightClarification, planWorkTeam } from "@/lib/ai/work-team-plan";
 import { isCurrentWeatherLookup, isSimpleBrowserLookup } from "@/lib/ai/browser-intent";
 import { InferencePolicyError, inputBudgetDetailsHeader, inputBudgetHeader, resolveInferencePolicy, withModelOutputBudget } from "@/lib/ai/inference-policy";
-import { chooseAnswerSource, isInternalKnowledgeQuestion } from "@/lib/ai/answer-source";
+import { chooseAnswerSource, isDirectContentTask, isInternalKnowledgeQuestion, isReadOnlyPublicLookup } from "@/lib/ai/answer-source";
 import { collectAnswerEvidence } from "@/lib/ai/answer-evidence";
+import { virtualWindowsBlocker } from "@/lib/ai/virtual-windows-preflight";
+import { DEFAULT_AGENT_ROLE_ID } from "@/config/agent-roles";
+import { requestsCurrentLocation } from "@/lib/ai/location-intent";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -61,7 +64,9 @@ export async function POST(request: Request) {
         throw new ApiHttpError(403, "LOCAL_MODEL_REQUIRED", "Work 的自动推理强度只允许本机模型判断。");
       }
     }
-    const autoModes = body.modelProfileId === "configured" || !body.modelProfileId ? configuredSupportedModes() : ["light", "medium", "ultra"];
+    const requestedModelProfileId = body.modelProfileId ?? "configured";
+    const declaredSupportedModes = getDeclaredModelSupportedModes(requestedModelProfileId);
+    const autoModes = declaredSupportedModes ?? (requestedModelProfileId === "configured" ? configuredSupportedModes() : ["light", "medium", "ultra"]);
     const selectedMode = autoConfig ? await chooseAutoInferenceMode({ text: userText, model: autoConfig, supportedModes: autoModes, signal: request.signal }) : body.mode;
     const requestedModelContextTokens = getModelConfig(body.modelProfileId ?? "configured").contextTokens;
     let policy;
@@ -72,6 +77,7 @@ export async function POST(request: Request) {
         configuredTimeoutMs: process.env.LLM_TIMEOUT_MS?.trim() ? getAssistantTimeoutMs() : undefined,
         modelContextTokens: requestedModelContextTokens,
         configuredSupportedModes: configuredSupportedModes(),
+        modelSupportedModes: declaredSupportedModes,
       });
     } catch (error) {
       if (error instanceof InferencePolicyError) throw new ApiHttpError(error.status, error.code, error.message);
@@ -87,9 +93,14 @@ export async function POST(request: Request) {
       }
     }
     const codeArtifact = requestsCodeArtifact(userText);
+    const currentLocationLookup = body.experience === "work" && body.workflowMode === "normal"
+      && body.collaboratorAgentIds.length === 0 && body.knowledgeDocumentIds.length === 0
+      && !body.wechatSnapshotId && !body.projectId && !body.customerId
+      && !isInternalKnowledgeQuestion(userText) && !isCurrentWeatherLookup(userText)
+      && isReadOnlyPublicLookup(userText, "web") && requestsCurrentLocation(userText);
     const weatherLookup = body.workflowMode === "normal" && body.collaboratorAgentIds.length === 0
       && body.knowledgeDocumentIds.length === 0 && !body.wechatSnapshotId && !isInternalKnowledgeQuestion(userText) && isCurrentWeatherLookup(userText);
-    const browserLookup = body.experience === "work" && body.workflowMode === "normal"
+    const browserLookup = body.experience === "work" && body.workflowMode === "normal" && !currentLocationLookup
       && body.collaboratorAgentIds.length === 0 && body.knowledgeDocumentIds.length === 0
       && !body.wechatSnapshotId && isSimpleBrowserLookup(userText);
     const generationOptions = getModelGenerationOptions(policy.resolvedMode, modelConfig.backend, modelConfig.maxOutputTokens, codeArtifact, modelConfig.contextTokens);
@@ -163,15 +174,21 @@ export async function POST(request: Request) {
     const continuing = /^(?:请)?(?:继续(?:工作|任务|完成|处理)?|接着(?:做|处理)?|完成剩余(?:任务|工作))[。！!\s]*$/.test(userText.trim());
     const effectiveGoal = priorWorkRun?.goal && (continuing || priorWorkRun.state === "needs-input")
       ? continuing ? priorWorkRun.goal : `${priorWorkRun.goal}\n用户补充条件：${userText}` : userText;
-    const clarification = body.experience === "work" && body.workflowMode !== "plan" && priorWorkRun?.state !== "needs-input" ? flightClarification(effectiveGoal) : undefined;
+    const computerBlocker = body.experience === "work" && body.workflowMode !== "plan" && backendAgent?.type === "local" ? await virtualWindowsBlocker(effectiveGoal) : undefined;
+    const clarification = computerBlocker ?? (body.experience === "work" && body.workflowMode !== "plan" && priorWorkRun?.state !== "needs-input" ? flightClarification(effectiveGoal) : undefined);
     const team = planWorkTeam({ text: effectiveGoal, lead: backendAgent, roster: roster?.agents ?? [], teamMode: clarification ? "single" : body.teamMode,
       manual: manualCollaborators, collaborationMode: body.collaborationMode ?? inferCollaborationMode(effectiveGoal), planOnly: body.workflowMode === "plan" });
     const collaborators = [...team.prepare, ...team.review];
-    if (collaborators.length && body.workflowMode !== "plan") resolvedPolicy.timeoutMs = Math.max(resolvedPolicy.timeoutMs, 900_000);
+    if ((backendAgent || collaborators.length) && body.experience === "work" && body.workflowMode !== "plan") resolvedPolicy.timeoutMs = Math.max(resolvedPolicy.timeoutMs, 900_000);
     const knowledge = projectContext ? { text: projectContext.text, coverage: projectContext.coverage } : await buildKnowledgeContext(knowledgeIds, Math.max(0, resolvedPolicy.inputBudget.maxContextCharacters - userText.length));
     const answerSource = await chooseAnswerSource({ text: userText, selectedDocuments: knowledgeIds.length > 0, projectOnly: projectContext?.project.memoryMode === "project-only", signal: request.signal });
-    const evidence = body.workflowMode !== "plan" && !weatherLookup && !browserLookup && !codeArtifact && !body.wechatSnapshotId && profile.toolNames.length > 0
-      ? await collectAnswerEvidence({ text: userText, source: answerSource, documentIds: knowledgeIds, projectOnly: projectContext?.project.memoryMode === "project-only", contextBudget: (modelConfig.contextTokens ?? 8192) <= 8192 ? 3500 : 4500 }) : undefined;
+    const directChat = body.experience === "chat" && body.workflowMode === "normal" && answerSource === "direct"
+      && !backendAgent && (!body.agentRoleId || body.agentRoleId === DEFAULT_AGENT_ROLE_ID) && !body.customerId && !knowledgeIds.length && !projectContext
+      && !body.wechatSnapshotId && !weatherLookup && !browserLookup && !team.prepare.length && !team.review.length
+      && body.messages.every(message => message.parts.every(part => part.type === "text")) && isDirectContentTask(userText);
+    const readOnlyWeb = !currentLocationLookup && !clarification && !knowledgeIds.length && !projectContext && !body.customerId && !weatherLookup && !codeArtifact && isReadOnlyPublicLookup(userText, answerSource);
+    const evidence = body.workflowMode !== "plan" && !currentLocationLookup && !weatherLookup && (!browserLookup || readOnlyWeb) && !codeArtifact && !body.wechatSnapshotId && (profile.toolNames.length > 0 || readOnlyWeb)
+      ? await collectAnswerEvidence({ text: userText, source: answerSource, documentIds: knowledgeIds, projectOnly: projectContext?.project.memoryMode === "project-only", contextBudget: (modelConfig.contextTokens ?? 8192) <= 8192 ? 3500 : 4500, signal: request.signal, readOnlyWeb }) : undefined;
     if (evidence) profile.instructions += evidence.instructions;
     const uiMessages = knowledge.text ? body.messages.map((message) => {
       let contextAdded = false;
@@ -199,14 +216,14 @@ export async function POST(request: Request) {
       ...(evidence ? { evidence } : {}),
       ...(body.experience === "work" && backendAgent && body.workflowMode !== "plan" ? { workRun: {
         chatId: body.currentChatId ?? crypto.randomUUID(), agentId: backendAgent.id, projectId: body.projectId ?? null, model: modelConfig.model, goal: effectiveGoal, workspace: backendAgent.workspace,
-        ...(clarification ? { pendingQuestions: clarification.missing } : {}), reviewerIds: team.review.map((agent) => agent.id),
+        ...(clarification ? { pendingQuestions: clarification.missing } : {}), reviewerIds: readOnlyWeb ? [] : team.review.map((agent) => agent.id),
       } } : {}),
       ...(body.experience === "work" && backendAgent ? { leadProgress: { agentId: backendAgent.id, name: backendAgent.name, ...(backendAgent.avatar === "image" ? { avatarUrl: `/api/v1/cowagent/agents/${encodeURIComponent(backendAgent.id)}/avatar?v=${encodeURIComponent(backendAgent.avatarRev || "0")}` } : {}) } } : {}),
       ...(clarification ? { clarification } : {}),
-      ...(team.prepare.length ? { prepare: (onProgress: (progress: import("@/lib/contracts/agent-progress").AgentProgress) => void, signal: AbortSignal) => runLocalAgentTeam({ collaborators: team.prepare, lead: backendAgent, model: modelConfig, userText, ...(body.teamMode === "auto" && !manualCollaborators.length ? { phase: "prepare" as const, executionContext: JSON.stringify({ workspace: backendAgent?.workspace }) } : {}), ...(projectContext ? { projectContext: { instructions: projectContext.instructions, text: projectContext.text, projectOnly: projectContext.project.memoryMode === "project-only" } } : {}), signal, collaborationMode: team.mode, planOnly: body.workflowMode === "plan", onProgress }) } : {}),
-      ...(team.review.length ? { review: (answer: string, run: WorkRun, onProgress: (progress: import("@/lib/contracts/agent-progress").AgentProgress) => void, signal: AbortSignal) => runLocalAgentTeam({ collaborators: team.review, lead: backendAgent, model: modelConfig, userText: run.goal, signal, collaborationMode: "sequential", phase: "review", executionContext: JSON.stringify({ workspace: run.workspace, answer: answer.slice(-1600), receipts: run.receipts.slice(-12).map((receipt) => ({ agentId: receipt.agentId, action: receipt.action, state: receipt.state, facts: receipt.facts })) }).slice(0, 9000), ...(projectContext ? { projectContext: { instructions: projectContext.instructions, text: projectContext.text, projectOnly: projectContext.project.memoryMode === "project-only" } } : {}), onProgress }) } : {}),
-      options: { mode: policy.resolvedMode, customer, profile, modelProfileId: modelConfig.profileId, projectOnly: projectContext?.project.memoryMode === "project-only",
-        answerSource,
+      ...(!readOnlyWeb && team.prepare.length ? { prepare: (onProgress: (progress: import("@/lib/contracts/agent-progress").AgentProgress) => void, signal: AbortSignal) => runLocalAgentTeam({ collaborators: team.prepare, lead: backendAgent, model: modelConfig, userText, ...(body.teamMode === "auto" && !manualCollaborators.length ? { phase: "prepare" as const, executionContext: JSON.stringify({ workspace: backendAgent?.workspace }) } : {}), ...(projectContext ? { projectContext: { instructions: projectContext.instructions, text: projectContext.text, projectOnly: projectContext.project.memoryMode === "project-only" } } : {}), signal, collaborationMode: team.mode, planOnly: body.workflowMode === "plan", onProgress }) } : {}),
+      ...(!readOnlyWeb && team.review.length ? { review: (answer: string, run: WorkRun, onProgress: (progress: import("@/lib/contracts/agent-progress").AgentProgress) => void, signal: AbortSignal) => runLocalAgentTeam({ collaborators: team.review, lead: backendAgent, model: modelConfig, userText: run.goal, signal, collaborationMode: "sequential", phase: "review", executionContext: JSON.stringify({ workspace: run.workspace, answer: answer.slice(-1600), receipts: run.receipts.slice(-12).map((receipt) => ({ agentId: receipt.agentId, action: receipt.action, state: receipt.state, facts: receipt.facts })) }).slice(0, 9000), ...(projectContext ? { projectContext: { instructions: projectContext.instructions, text: projectContext.text, projectOnly: projectContext.project.memoryMode === "project-only" } } : {}), onProgress }) } : {}),
+      options: { mode: policy.resolvedMode, customer, profile: directChat ? { ...profile, instructions: "", toolNames: [] } : profile, directChat, modelProfileId: modelConfig.profileId, projectOnly: projectContext?.project.memoryMode === "project-only",
+        answerSource, evidenceOnly: Boolean(evidence?.readOnlyWeb), currentLocationLookup,
         codeArtifact, browserLookup, weatherLookup, workDomain: body.experience === "work" ? await chooseWorkDomain({ text: userText, agent: backendAgent ? { id: backendAgent.id, type: backendAgent.type, agentType: backendAgent.agentType, roleIds: backendAgent.roleIds } : undefined }) : "sales", continuation: false, ...(body.workflowMode !== "plan" && body.experience === "work" && backendAgent ? { workAgentId: backendAgent.id, workAgentPermissions: backendAgent.permissions ?? { read: true, create: false, modify: false, delete: false, tools: false } } : {}) },
       abortSignal: request.signal,
       timeoutMs: Math.max(30_000, resolvedPolicy.timeoutMs - (Date.now() - startedAt)),
@@ -216,7 +233,7 @@ export async function POST(request: Request) {
         "X-Content-Type-Options": "nosniff",
         "X-Request-Id": id,
         "X-Model-Id": modelConfig.model,
-        "X-Agent-Team": [backendAgent?.id, ...collaborators.map((agent) => agent.id)].filter(Boolean).join(","),
+        "X-Agent-Team": [backendAgent?.id, ...(!readOnlyWeb ? collaborators.map((agent) => agent.id) : [])].filter(Boolean).join(","),
         "X-Model-Profile": modelConfig.profileId,
         "X-Requested-Model-Profile": body.modelProfileId ?? "configured",
         "X-Inference-Mode": policy.resolvedMode,
@@ -232,6 +249,7 @@ export async function POST(request: Request) {
         "X-Wechat-Source": body.wechatSnapshotId ? "desktop-readonly" : "none",
         "X-Knowledge-Coverage": encodeURIComponent(JSON.stringify(knowledge.coverage)),
         "X-Answer-Source": answerSource,
+        "X-Chat-Path": directChat ? "direct-content" : "standard",
         "X-Agent-Skills": profile.skills.map((skill) => `${skill.id}@${skill.version}`).join(","),
       },
     });
